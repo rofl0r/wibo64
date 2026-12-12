@@ -667,10 +667,23 @@ static GuestWalkResult guestUnwindFrom(GuestWalk *w, const WiboContext64 *start,
 	return guestWalk(w, start, startIsCaller, nextRec);
 }
 
+// Origin of the dispatch whose handler is running. A handler that calls RtlUnwindEx directly (the MSVC SEH
+// __except handler does) unwinds from its own host-invoked frame, whose caller is host dispatch code. The walk
+// cannot cross from there to the guest stack. kernel32_unwindTo falls back to this origin when its walk fails.
+static __thread WiboContext64 t_dispatchStart;
+static __thread bool t_dispatchStartIsCaller;
+static __thread const GuestCallRecord *t_dispatchNextRec;
+static __thread int t_dispatchDepth;
+
 // Search pass, then the unwind pass if a handler asked for one.
 static GuestWalkResult guestDispatch(GuestWalk *w, const WiboContext64 *start, bool startIsCaller,
 									 const GuestCallRecord *nextRec) {
+	t_dispatchStart = *start;
+	t_dispatchStartIsCaller = startIsCaller;
+	t_dispatchNextRec = nextRec;
+	t_dispatchDepth++;
 	GuestWalkResult result = guestWalk(w, start, startIsCaller, nextRec);
+	t_dispatchDepth--;
 	if (result != GuestWalkUnwindRequested) {
 		return result;
 	}
@@ -707,6 +720,17 @@ __asm__(".text\n"
 void wiboResumeUnwind64(const uint64_t regs[15]) __attribute__((noreturn));
 
 __attribute__((noreturn)) static void resumeAtContext64(const WiboWin64Context *ctx) {
+	// A resume from inside a fault handler jumps away without sigreturn, so the fault signals stay blocked.
+	// Unblock them, or the next guest fault is killed by the kernel instead of reaching the handler.
+	sigset_t faultSignals;
+	sigemptyset(&faultSignals);
+	sigaddset(&faultSignals, SIGSEGV);
+	sigaddset(&faultSignals, SIGBUS);
+	sigaddset(&faultSignals, SIGILL);
+	sigaddset(&faultSignals, SIGFPE);
+	sigprocmask(SIG_UNBLOCK, &faultSignals, NULL);
+	// The interrupted dispatch never returns through guestDispatch, so reset its depth here.
+	t_dispatchDepth = 0;
 	dropAbandonedGuestCallRecords(ctx->Rsp);
 	uint64_t regs[15] = {ctx->Rip, ctx->Rsp,  ctx->Rbp, ctx->Rbx, ctx->Rsi,  ctx->Rdi, ctx->R12, ctx->R13,
 						 ctx->R14, ctx->R15, ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->R8,  ctx->R9};
@@ -812,7 +836,19 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	walk.targetIp = targetIp;
 	walk.returnValue = returnValue;
 	const int uhDepth = t_uhDoneCount;
-	if (guestUnwindFrom(&walk, &start, true, rec->prev) == GuestWalkTargetReached) {
+	GuestWalkResult unwindResult = guestUnwindFrom(&walk, &start, true, rec->prev);
+	if (unwindResult != GuestWalkTargetReached && t_dispatchDepth > 0) {
+		// The caller is a handler invoked by an active dispatch. Its frame chain leads into host dispatch code,
+		// not the guest stack. Retry from the dispatch origin, which names the original guest frames.
+		t_uhDoneCount = uhDepth;
+		memset(&walk, 0, sizeof(walk));
+		walk.record = record;
+		walk.targetFrame = targetFrame;
+		walk.targetIp = targetIp;
+		walk.returnValue = returnValue;
+		unwindResult = guestUnwindFrom(&walk, &t_dispatchStart, t_dispatchStartIsCaller, t_dispatchNextRec);
+	}
+	if (unwindResult == GuestWalkTargetReached) {
 		// The MS CRT unwinds with STATUS_UNWIND_CONSOLIDATE to run catch funclets. Its callback runs the catch
 		// on the target frame and returns the address to resume at. The callback runs on the host stack below
 		// the abandoned frames, so its own stack use cannot clobber them, and the record stays readable above it.

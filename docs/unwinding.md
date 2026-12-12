@@ -300,10 +300,11 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
   handled.
 - `XMM` and `MXCSR` are not restored on resume.
 - MSVC C++ rethrow through an inner `try` whose `catch` does not match
-  (`testMismatchThroughInnerTry` in `test/msvc/test_cxx_eh.cpp`) is not yet
-  handled. The MS CRT's rethrow from its cleanup landing is not matched by
-  the outer `catch`, so the exception ends unhandled (abort, exit code 3).
-  Only the MSVC CI artifact reproduces it; the MinGW fixture does not.
+  (`testMismatchThroughInnerTry` in `test/msvc/test_cxx_eh.cpp`) was not
+  handled at the time of writing. The MS CRT's rethrow from its cleanup
+  landing was not matched by the outer `catch`, so the exception ended
+  unhandled (abort, exit code 3). The current MSVC Win64 binaries pass
+  under wibo64; re-check this case on the next CI artifact run.
 
 ### MSVC C++ unwinds (Win64, `STATUS_UNWIND_CONSOLIDATE`)
 
@@ -342,9 +343,20 @@ MSVC C++ EH on Win64 runs the guest's own `__CxxFrameHandler4` (the default
 `cl /MT` x64 link) or `__CxxFrameHandler3` (`/d2FH4-`). wibo does not supply
 either handler; it supplies the unwind services they call (`RtlUnwindEx`,
 `STATUS_UNWIND_CONSOLIDATE`, `RtlPcToFileHeader`, the rethrow search). The
-`win64-msvc-cxx` CI job asserts both handlers; that step is not yet run. The
-`testNestedRethrow` case in `test/msvc/test_cxx_eh.cpp` still fails (see
-`docs/translation-fixes.md`).
+`win64-msvc-cxx` CI job asserts both handlers and runs the built binaries on
+Windows only. It does not run them under wibo64. Local runs of the CI
+artifact binaries (`test_cxx_eh64.exe`, `test_cxx_eh64_fh3.exe`) pass under
+wibo64, including `testNestedRethrow` and `testMismatchThroughInnerTry`.
+
+MSVC SEH on Win64 (`__CxxFrameHandler3` as the `__except` handler) calls
+`RtlUnwindEx` directly from its search pass. The handler runs on the host
+stack, invoked by `guestWalk`, so its frame chain leads into host dispatch
+code, not the guest stack. `guestDispatch` records its origin per thread.
+When the first unwind walk in `kernel32_unwindTo` fails, it retries from
+that origin. Callee `__finally` funclets then run in the unwind pass. The
+retry resumes with `resumeAtContext64`, which jumps away without `sigreturn`.
+It unblocks the fault signals first, or the next guest fault is killed by
+the kernel instead of reaching the fault handler.
 
 ## Not yet implemented
 
