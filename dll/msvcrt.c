@@ -539,7 +539,9 @@ static void formatMs(OutBuf *o, LPCSTR fmt, ArgSource *src) {
 
 		char conv = *p;
 		if (!conv) {
-			outAppend(o, spec, (size_t)(p - spec));
+			// MS CRT drops an incomplete conversion at the end of the
+			// format. LINK pools format strings so one format can end
+			// in a bare '%': "%s Directory\n%" then NUL.
 			break;
 		}
 		p++;
