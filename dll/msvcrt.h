@@ -296,6 +296,9 @@ GUEST_PTR *CDECL msvcrt___p__environ(void);
 GUEST_PTR *CDECL msvcrt___p__pgmptr(void);
 int CDECL_VARARG msvcrt_fprintf(void *stream, LPCSTR format, ...);
 int CDECL msvcrt_vfprintf(void *stream, LPCSTR format, void *ap);
+// UCRT dispatch used by MSVC inline headers: (options, stream, format, locale, ap). Options and locale are ignored; see msvcrt.c.
+int CDECL msvcrt___stdio_common_vfprintf(unsigned long long options, void *stream, LPCSTR format, void *locale, void *ap);
+void *CDECL msvcrt___acrt_iob_func(unsigned index);
 int CDECL_VARARG msvcrt_wprintf(LPCWSTR format, ...);
 int CDECL msvcrt_vwprintf(LPCWSTR format, void *ap);
 int CDECL_VARARG msvcrt_fwprintf(void *stream, LPCWSTR format, ...);

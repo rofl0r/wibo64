@@ -1408,6 +1408,31 @@ int CDECL msvcrt_vfprintf(void *stream, LPCSTR format, void *ap) {
 	return printToStream(f, format, &src);
 }
 
+// UCRT entry points used by the MSVC inline stdio headers. MSVC 14.29 objects
+// expand printf/fprintf to __stdio_common_vfprintf(options, stream, format,
+// NULL locale, ap) and stdout to __acrt_iob_func(1). Options select legacy
+// formatting quirks and the locale argument is C-locale only in wibo, so both
+// are ignored. The stream is a wibo FILE slot; an out-of-range index yields NULL.
+int CDECL msvcrt___stdio_common_vfprintf(unsigned long long options, void *stream, LPCSTR format, void *locale, void *ap) {
+	HOST_CONTEXT_GUARD();
+	(void)options;
+	(void)locale;
+	FILE *f = hostStream(stream);
+	if (!f) {
+		return -1;
+	}
+	ArgSource src = {.host = NULL, .ms = ap};
+	return printToStream(f, format, &src);
+}
+
+void *CDECL msvcrt___acrt_iob_func(unsigned index) {
+	HOST_CONTEXT_GUARD();
+	if (index >= MSVCRT_IOB_COUNT) {
+		return NULL;
+	}
+	return g_iob + index * MSVCRT_FILE_SIZE;
+}
+
 int CDECL_VARARG msvcrt_printf(LPCSTR format, ...) {
 	HOST_CONTEXT_GUARD();
 	va_list ap;
