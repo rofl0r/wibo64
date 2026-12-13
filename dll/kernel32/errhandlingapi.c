@@ -1782,19 +1782,17 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 // esp is the caller's stack pointer before it pushed this call's arguments.
 void kernel32_guestCallerRegs(uint32_t *ebx, uint32_t *esi, uint32_t *edi, uint32_t *ebp, uint32_t *eip,
 							  uint32_t *esp, uint32_t argBytes) {
-	(void)argBytes;
 	const GuestLink *link = currentThreadTeb->GuestCallFrame;
 	const uint32_t *slots = (const uint32_t *)(uintptr_t)link->guestSp;
 	linkGuestRegs(link, ebx, esi, edi);
-#if defined(__x86_64__)
 	*ebp = slots[kRaiseSlotEbp / 4];
 	*eip = slots[kRaiseSlotEip / 4];
-	*esp = (uint32_t)(link->guestSp + kRaiseSlotEsp);
-#else
-	*ebp = slots[kRaiseSlotEbp / 4];
-	*eip = slots[kRaiseSlotEip / 4];
-	*esp = slots[kRaiseSlotEsp / 4];
-#endif
+	// guestSp points at the thunk's saved slots. The caller esp is past
+	// them (kRaiseSlotEsp) minus the call arguments still on the stack:
+	// _setjmp3 passes argBytes 8 (buf+init), RtlCaptureContext passes 0.
+	// On x86_64 hosts argBytes had no effect either; the landing esp was
+	// already guestSp+20 and _setjmp3 ignored it. Keep one rule for both.
+	*esp = (uint32_t)(link->guestSp + kRaiseSlotEsp - argBytes);
 }
 
 // The link whose guestSp a captured esp belongs to: the first link, innermost
