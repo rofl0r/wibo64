@@ -142,11 +142,10 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   i386 (NYI in `ehdata.h`; defined only for x64/ARM). No CL 6/7 i386
   output checked at `/Od /O1 /O2 /Ox` ever sets the field. PE32+ guests
   use their own `__CxxFrameHandler3/4`, which reads the map natively.
-- Collided unwinds are not supported on either guest bitness. Exit unwinds
-  (`RtlUnwindEx` with a NULL target) unwind every frame, then terminate the
-  thread. A nested `RtlUnwindEx` from inside a
-  32-bit unwind handler is fatal. A 32-bit unwind handler that does not return
-  `ExceptionContinueSearch` is fatal.
+- Exit unwinds (`RtlUnwindEx` with a NULL target) unwind every frame, then
+  terminate the thread. Collided unwinds (a nested `RtlUnwindEx` from inside
+  an unwind handler) are supported on both widths. A 32-bit unwind handler
+  that does not return `ExceptionContinueSearch` is fatal.
 - The 32-bit unwind walk depends on an EBP chain and fails for frames built
   without frame pointers. Landing restores EBX/ESI/EDI approximately from the
   link record and does not restore EFLAGS. Win64 landing does not restore
@@ -301,8 +300,8 @@ Done on `translate-to-c`:
   update 4: the anomaly does not reproduce on current HEAD.
 
 Still open from the handover: the defensive IP-to-state abort (no i386
-shape produces a map; see the EH limits list), exit and collided
-unwinds are fatal, and 64-bit `longjmp` (now implemented; see above).
+shape produces a map; see the EH limits list). Exit unwinds, collided
+unwinds and 64-bit `longjmp` are implemented; see above.
 
 ## Session update 4 (dumpbin '%', rc.exe, lea probes)
 

@@ -93,7 +93,9 @@ handler half-run.
    no target to validate or locate), every registration unwinds to the end
    of the chain, then the thread terminates (step 6 is replaced by
    `kernel32_exitThreadInternal`).
-2. A nested `RtlUnwindEx` from inside an unwind handler is fatal (`g_unwinding`).
+2. A nested `RtlUnwindEx` from inside an unwind handler is a collided
+   unwind: it runs with `EXCEPTION_COLLIDED_UNWIND` set, wins over the
+   outer unwind, and lands directly (the outer pass never resumes).
 3. `unwindChainValid`: the exception chain must reach the target. Each
    entry must lie on the guest stack and be above the one before it.
 4. `findUnwindSite`: walks the EBP chain from the innermost guest call to
@@ -130,8 +132,8 @@ Landing paths:
   (`TEST_CFLAGS_test_unwind_seh32` in the Makefile).
 - EBX, ESI and EDI are restored approximately from the link record, and EFLAGS
   is not restored.
-- Nested unwinds and non-`ContinueSearch` handler results are fatal.
-  Exit unwinds are supported (see RtlUnwindEx step 1).
+- Non-`ContinueSearch` handler results are fatal. Exit unwinds and
+  collided unwinds are supported (see RtlUnwindEx steps 1-2).
 - `longjmp` (`msvcrt_longjmp`) lands directly on the `_setjmp3` register
   state through `kernel32_landAt`. For `_setjmp3` buffers it first invokes
   the buffer's `UnwindFunc` (`__CxxLongjmpUnwind`), which unwinds the
@@ -355,8 +357,9 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
 - `RtlUnwindEx` from host code uses the innermost guest call as its origin,
   so the walk may start from the wrong frame.
 - Exit unwinds (NULL target) unwind every frame, then terminate the
-  thread with the return value as its exit code. `EXCEPTION_COLLIDED_UNWIND`
-  is not handled.
+  thread with the return value as its exit code. Collided unwinds are
+  supported: a nested `RtlUnwindEx` from an unwind handler wins and lands
+  directly, with `EXCEPTION_COLLIDED_UNWIND` on its record.
 - `XMM` and `MXCSR` are not restored on resume.
 - MSVC C++ rethrow through an inner `try` whose `catch` does not match
   (`testMismatchThroughInnerTry`) and nested rethrow
@@ -423,7 +426,8 @@ the kernel instead of reaching the fault handler.
 
 ## Not yet implemented
 
-- Collided unwinds on either guest bitness.
+- None in unwind dispatch. Remaining EH limits are in the per-width lists
+  above (frame-pointer walk, register restore, VEH, capture context).
 
 ## Verification
 
