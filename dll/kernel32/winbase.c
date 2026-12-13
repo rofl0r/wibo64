@@ -656,49 +656,151 @@ UINT WINAPI SetHandleCount(UINT uNumber) {
 	return 0x3FFE;
 }
 
+enum {
+	kFormatMessageAllocateBuffer = 0x00000100,
+	kFormatMessageIgnoreInserts = 0x00000200,
+	kFormatMessageFromString = 0x00000400,
+	kFormatMessageFromHmodule = 0x00000800,
+	kFormatMessageFromSystem = 0x00001000,
+	kFormatMessageArgumentArray = 0x00002000,
+};
+
+// FORMAT_MESSAGE_FROM_SYSTEM text for codes with a Windows message. Host strerror text differs, so map the
+// common codes. Unknown codes fall back to strerror text for the same numeric value.
+static const char *systemMessageText(DWORD messageId) {
+	switch (messageId) {
+	case 0:
+		return "The operation completed successfully.\r\n";
+	case 2:
+		return "The system cannot find the file specified.\r\n";
+	case 3:
+		return "The system cannot find the path specified.\r\n";
+	case 5:
+		return "Access is denied.\r\n";
+	case 6:
+		return "The handle is invalid.\r\n";
+	case 8:
+		return "Not enough memory resources are available to process this command.\r\n";
+	case 18:
+		return "There are no more files.\r\n";
+	case 80:
+		return "The file exists.\r\n";
+	case 87:
+		return "The parameter is incorrect.\r\n";
+	case 122:
+		return "The data area passed to a system call is too small.\r\n";
+	case 126:
+		return "The specified module could not be found.\r\n";
+	case 127:
+		return "The specified procedure could not be found.\r\n";
+	case 193:
+		return "is not a valid Win32 application.\r\n";
+	case 206:
+		return "The filename or extension is too long.\r\n";
+	default:
+		break;
+	}
+	static __thread char text[128];
+	// strerror has no entry for most Win32 codes. Report a generic line instead of host errno text.
+	if ((int)messageId > 0 && (int)messageId < 200) {
+		snprintf(text, sizeof(text), "%s", strerror((int)messageId));
+	} else {
+		snprintf(text, sizeof(text), "Unknown error %u\r\n", messageId);
+	}
+	// Ensure the fallback ends with the same line ending as the table entries.
+	size_t length = strlen(text);
+	if (length < 2 || strcmp(text + length - 2, "\r\n") != 0) {
+		if (length < sizeof(text) - 2) {
+			text[length++] = '\r';
+			text[length++] = '\n';
+			text[length] = '\0';
+		}
+	}
+	return text;
+}
+
 DWORD WINAPI FormatMessageA(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, DWORD dwLanguageId, LPSTR lpBuffer,
-							DWORD nSize, va_list *Arguments) {
+							DWORD nSize, void *Arguments) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("FormatMessageA(%u, %p, %u, %u, %p, %u, %p)\n", dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer,
 			  nSize, Arguments);
+	(void)dwLanguageId;
+	(void)Arguments;
 
-	if (dwFlags & 0x00000100) {
-		// FORMAT_MESSAGE_ALLOCATE_BUFFER
-	} else if (dwFlags & 0x00002000) {
-		// FORMAT_MESSAGE_ARGUMENT_ARRAY
-	} else if (dwFlags & 0x00000800) {
-		// FORMAT_MESSAGE_FROM_HMODULE
-	} else if (dwFlags & 0x00000400) {
-		// FORMAT_MESSAGE_FROM_STRING
-	} else if (dwFlags & 0x00001000) {
-		// FORMAT_MESSAGE_FROM_SYSTEM
-		const char *message = strerror((int)dwMessageId);
-		size_t length = strlen(message);
-		if (!lpBuffer || nSize == 0) {
-			kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
-			return 0;
+	if (dwFlags & kFormatMessageAllocateBuffer) {
+		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
+		return 0;
+	}
+	const char *message = NULL;
+	if (dwFlags & kFormatMessageFromSystem) {
+		message = systemMessageText(dwMessageId);
+	} else if (dwFlags & kFormatMessageFromString) {
+		message = (const char *)lpSource;
+	}
+	if (!message) {
+		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
+		return 0;
+	}
+	size_t length = strlen(message);
+	if (!(dwFlags & kFormatMessageAllocateBuffer) && (!lpBuffer || nSize == 0)) {
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		return 0;
+	}
+	if ((size_t)nSize <= length) {
+		if (nSize > 0 && lpBuffer) {
+			memcpy(lpBuffer, message, nSize - 1);
+			lpBuffer[nSize - 1] = '\0';
 		}
-		strncpy(lpBuffer, message, (size_t)nSize);
-		if ((size_t)nSize <= length) {
-			if (nSize > 0) {
-				lpBuffer[nSize - 1] = '\0';
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		return 0;
+	}
+	memcpy(lpBuffer, message, length);
+	lpBuffer[length] = '\0';
+	return (DWORD)length;
+}
+
+DWORD WINAPI FormatMessageW(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, DWORD dwLanguageId, LPWSTR lpBuffer,
+							DWORD nSize, void *Arguments) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("FormatMessageW(%u, %p, %u, %u, %p, %u, %p)\n", dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer,
+			  nSize, Arguments);
+	(void)dwLanguageId;
+	(void)Arguments;
+
+	if (dwFlags & kFormatMessageAllocateBuffer) {
+		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
+		return 0;
+	}
+	const char *message = NULL;
+	if (dwFlags & kFormatMessageFromSystem) {
+		message = systemMessageText(dwMessageId);
+	} else if (dwFlags & kFormatMessageFromString) {
+		message = (const char *)lpSource;
+	}
+	if (!message) {
+		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
+		return 0;
+	}
+	size_t length = strlen(message);
+	if (!(dwFlags & kFormatMessageAllocateBuffer) && (!lpBuffer || nSize == 0)) {
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		return 0;
+	}
+	if ((size_t)nSize <= length) {
+		if (nSize > 0 && lpBuffer) {
+			for (DWORD i = 0; i + 1 < nSize; i++) {
+				lpBuffer[i] = (uint16_t)(unsigned char)message[i];
 			}
-			kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
-			return 0;
+			lpBuffer[nSize - 1] = 0;
 		}
-		lpBuffer[length] = '\0';
-		return (DWORD)length;
-	} else if (dwFlags & 0x00000200) {
-		// FORMAT_MESSAGE_IGNORE_INSERTS
-	} else {
-		// unhandled?
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		return 0;
 	}
-
-	if (lpBuffer && nSize > 0) {
-		lpBuffer[0] = '\0';
+	for (size_t i = 0; i < length; i++) {
+		lpBuffer[i] = (uint16_t)(unsigned char)message[i];
 	}
-	kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
-	return 0;
+	lpBuffer[length] = 0;
+	return (DWORD)length;
 }
 
 PVOID WINAPI EncodePointer(PVOID Ptr) {
