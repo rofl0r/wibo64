@@ -324,7 +324,18 @@ __attribute__((no_stack_protector)) static bool resumeRaisedException(EXCEPTION_
 	if (!dispatchGuestRegistrations(teb, record, &ctx, slot + kRaiseSlotEsp)) {
 		return false;
 	}
-	return memcmp(&ctx, &original, sizeof(ctx)) == 0;
+	if (memcmp(&ctx, &original, sizeof(ctx)) == 0) {
+		return true;
+	}
+	// Redirected continue: land at the edited context, discarding the
+	// Raise host frame. The return-address frame esp points just past the
+	// thunk record; the landing must expose the return address one slot
+	// lower, as on the 64-bit path. Only when the handler left esp alone.
+	if (ctx.Esp == original.Esp) {
+		ctx.Esp -= 4;
+	}
+	kernel32_landAt(ctx.Esp, ctx.Ebp, ctx.Eip, ctx.Eax);
+	return false;
 }
 #endif
 
@@ -996,16 +1007,27 @@ static bool resumeRaisedException64(EXCEPTION_RECORD *record) {
 	WiboContext64 start;
 	wibo_contextToUnwind(&original, &start);
 	WiboWin64Context ctx = original;
-	// Vectored handlers run before the SEH search. A continue resumes the
-	// RaiseException call normally when the context is unchanged; a changed
-	// context cannot resume here (same limit as SEH continue below).
+	// Vectored handlers run before the SEH search. A continue with an
+	// unchanged context resumes the RaiseException call normally. A changed
+	// context resumes there too: resumeAtContext64 discards the Raise host
+	// frame and jumps to the edited context, exactly as a handler redirect
+	// on Windows does. The edited context is the return-address frame, so
+	// its rsp points just past the thunk record: the landing rsp must be
+	// one slot lower to expose the call's return address, which the
+	// trampoline's ret then consumes. Only the rip edit needs this; an
+	// unchanged rsp already has the slot consumed by the normal return.
 	{
 		EXCEPTION_POINTERS pointers = {toGuestPtr(record), toGuestPtr(&ctx)};
 		if (runVectoredHandlers(g_vehList, &pointers) &&
 			(!g_vchList || runVectoredHandlers(g_vchList, &pointers)) &&
-			memcmp(&ctx, &original, sizeof(ctx)) == 0 &&
 			!(record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) {
-			return true;
+			if (memcmp(&ctx, &original, sizeof(ctx)) == 0) {
+				return true;
+			}
+			if (ctx.Rsp == original.Rsp) {
+				ctx.Rsp -= 8;
+			}
+			resumeAtContext64(&ctx);
 		}
 	}
 	GuestWalk walk;
@@ -1016,7 +1038,17 @@ static bool resumeRaisedException64(EXCEPTION_RECORD *record) {
 	case GuestWalkTargetReached:
 		resumeAtContext64(&walk.landing);
 	case GuestWalkContinueExecution:
-		return !(record->ExceptionFlags & EXCEPTION_NONCONTINUABLE) && memcmp(&ctx, &original, sizeof(ctx)) == 0;
+		if (record->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
+			return false;
+		}
+		if (memcmp(&ctx, &original, sizeof(ctx)) == 0) {
+			return true;
+		}
+		if (ctx.Rsp == original.Rsp) {
+			ctx.Rsp -= 8;
+		}
+		resumeAtContext64(&ctx);
+		return false;
 	default:
 		return false;
 	}
