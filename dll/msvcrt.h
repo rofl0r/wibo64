@@ -12,6 +12,8 @@ typedef void(_CC_CDECL *MSVCRT_FPE_HANDLER)(int, int);
 typedef int(_CC_CDECL _CC_FRAME *MSVCRT_FRAME_FN)(unsigned int frame);
 // MSVC thiscall copy constructor: this in ECX, the source object on the stack, callee cleans the stack argument.
 typedef void(_CC_THISCALL _CC_FRAME *MSVCRT_THIS_FN)(unsigned int dst, const void *src);
+// __CxxLongjmpUnwind: stdcall cleanup invoked by longjmp for _setjmp3 buffers.
+typedef void(_CC_STDCALL *MSVCRT_LONGJMP_UNWIND_FN)(void *buf);
 
 // Msvcrt subset shared by wibo64 (PE32+ guests) and wibo32 (PE32 guests).
 // Export names are these identifiers with the "msvcrt_" prefix stripped. FILE*
@@ -340,6 +342,8 @@ int CDECL msvcrt___C_specific_handler(void *record, void *frame, void *context, 
 int CDECL msvcrt__except_handler3(void *record, void *frame, void *context, void *dispatch);
 // MSVC C++ EH. The export names are __CxxFrameHandler (cdecl) and _CxxThrowException (stdcall, 8 bytes of args).
 int CDECL msvcrt___CxxFrameHandler(void *record, void *frame, void *context, void *dispatch);
+// __CxxLongjmpUnwind (stdcall): C++ cleanup for _setjmp3 longjmps.
+void WINAPI msvcrt___CxxLongjmpUnwind(void *buf);
 void WINAPI msvcrt__CxxThrowException(void *object, void *throwInfo);
 // type_info members and __RTDynamicCast (PE32 RTTI and dynamic_cast). See dll/msvcrt.c.
 const char *_CC_THISCALL msvcrt_typeInfoName(void *self);

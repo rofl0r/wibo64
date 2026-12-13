@@ -769,6 +769,8 @@ static void *msvcrtResolveByName(const char *name) {
 		return msvcrtThunkByName("typeInfoBefore");
 	if (strcmp(name, "__RTDynamicCast") == 0)
 		return msvcrtThunkByName("__RTDynamicCast");
+	if (strcmp(name, "___CxxLongjmpUnwind@4") == 0)
+		return msvcrtThunkByName("__CxxLongjmpUnwind");
 	void *data = msvcrtDataByName(name);
 	return data ? data : msvcrtThunkByName(name);
 }
@@ -6010,12 +6012,79 @@ void CDECL msvcrt__c_exit(void) {
 	msvcrt__cexit();
 }
 
+// MSVC x86 jmp_buf (_JUMP_BUFFER in SETJMP.H). _setjmp3 is an intrinsic in the
+// guest: it stores the caller registers itself, then calls the CRT helper that
+// fills Registration/TryLevel/Cookie/UnwindFunc/UnwindData. _setjmp (the
+// non-/EH form) fills only Registration and TryLevel. longjmp uses
+// UnwindFunc (when Cookie is the _setjmp3 magic) to run the cleanups of the
+// frames it skips before landing.
+typedef struct {
+	uint32_t ebx;
+	uint32_t esi;
+	uint32_t edi;
+	uint32_t ebp;
+	uint32_t esp;
+	uint32_t eip;
+	uint32_t registration;
+	uint32_t tryLevel;
+	uint32_t cookie;
+	uint32_t unwindFunc;
+	uint32_t unwindData[6];
+} MsJmpBuf;
+
 void CDECL msvcrt__seh_longjmp_unwind(void *context, void *coef) {
 	HOST_CONTEXT_GUARD();
-	(void)context;
 	(void)coef;
-	// MSVCR70 longjmp unwind notification. No frames are registered here, so
-	// there is nothing to unwind for this call shape.
+#if defined(WIBO_GUEST64)
+	(void)context;
+#else
+	// MSVCR70 longjmp unwind notification: context points at the jmp_buf and
+	// coef is unused. Unwind every registration above the setjmp frame's.
+	MsJmpBuf *jb = (MsJmpBuf *)context;
+	kernel32_longjmpUnwind(jb ? jb->registration : 0);
+#endif
+}
+
+// __CxxLongjmpUnwind (stdcall): run the C++ destructors of the frames a
+// longjmp skips. jb->unwindData[0] is the setjmp frame's registration (passed
+// by the guest intrinsic as an extra _setjmp3 argument) and jb->tryLevel is
+// that frame's saved trylevel. Frames above the target unwind through the
+// registration chain; the target frame itself unwinds to its saved state.
+void WINAPI msvcrt___CxxLongjmpUnwind(void *buf) {
+	HOST_CONTEXT_GUARD();
+#if defined(WIBO_GUEST64)
+	(void)buf;
+#else
+	MsJmpBuf *jb = (MsJmpBuf *)buf;
+	if (!jb) {
+		return;
+	}
+	uint32_t target = jb->unwindData[0] ? jb->unwindData[0] : jb->registration;
+	// UnwindData[0] is only meaningful when the guest passed an extra
+	// registration argument (init >= 1 with args present). Anything that is
+	// not a live registration frame on the chain falls back to Registration.
+	if (target && target != 0xFFFFFFFFu) {
+		uint32_t frame = (uint32_t)currentThreadTeb->Tib.ExceptionList;
+		bool onChain = false;
+		for (int depth = 0; frame != 0xFFFFFFFFu && frame != 0 && depth < 65536; depth++) {
+			if (frame == target) { onChain = true; break; }
+			frame = *(const uint32_t *)(uintptr_t)frame;
+		}
+		if (!onChain) {
+			target = jb->registration;
+		}
+	}
+	kernel32_longjmpUnwind(target);
+	if (target && target != 0xFFFFFFFFu) {
+		// The setjmp frame stays live: restore its saved trylevel without
+		// running its own destructors. Crossed frames already unwound via
+		// the chain walk above (EH3 __finally scopes and C++ actions).
+		if (cxxFuncInfo(target)) {
+			*(int32_t *)(uintptr_t)(target + kCxxTryLevelOffset) = (int32_t)jb->tryLevel;
+		}
+		currentThreadTeb->Tib.ExceptionList = target;
+	}
+#endif
 }
 
 int CDECL_VARARG msvcrt__wsopen(LPCWSTR filename, int flags, int shflag, ...) {
@@ -6086,17 +6155,6 @@ LPWSTR CDECL msvcrt__ultow(unsigned long value, LPWSTR buf, int radix) {
 	return buf;
 }
 
-// MSVC x86 jmp_buf prefix. Only this runtime's longjmp reads these fields.
-typedef struct {
-	uint32_t ebx;
-	uint32_t esi;
-	uint32_t edi;
-	uint32_t ebp;
-	uint32_t esp;
-	uint32_t eip;
-	uint32_t registration;
-} MsJmpBuf;
-
 int CDECL msvcrt__setjmp3(void *buf, int init) {
 	HOST_CONTEXT_GUARD();
 #if defined(WIBO_GUEST64)
@@ -6104,10 +6162,30 @@ int CDECL msvcrt__setjmp3(void *buf, int init) {
 	(void)init;
 	return 0;
 #else
-	(void)init;
 	MsJmpBuf *jb = (MsJmpBuf *)buf;
 	kernel32_guestCallerRegs(&jb->ebx, &jb->esi, &jb->edi, &jb->ebp, &jb->eip, &jb->esp, 8);
 	jb->registration = currentThreadTeb->Tib.ExceptionList;
+	jb->tryLevel = 0xFFFFFFFFu;
+	jb->cookie = 0x56433230u;
+	jb->unwindFunc = (uint32_t)(uintptr_t)msvcrtThunkByName("__CxxLongjmpUnwind");
+	memset(jb->unwindData, 0, sizeof jb->unwindData);
+	if (init > 0) {
+		// Extra arguments the guest intrinsic pushed past (buf, init) are still
+		// on the guest stack above the captured esp: [esp+8] is the first of
+		// them (the setjmp frame's registration), [esp+12] the next.
+		const uint32_t *extra = (const uint32_t *)(uintptr_t)(jb->esp + 8);
+		jb->unwindData[0] = extra[0];
+		jb->unwindData[1] = jb->registration;
+		if (init > 1) {
+			jb->tryLevel = extra[1];
+		}
+		for (int i = 2; i < init && i < 6; i++) {
+			jb->unwindData[i] = extra[i];
+		}
+	} else if (jb->registration && jb->registration != 0xFFFFFFFFu) {
+		jb->tryLevel = *(const uint32_t *)(uintptr_t)(jb->registration + 12);
+		jb->unwindData[1] = jb->registration;
+	}
 	return 0;
 #endif
 }
@@ -6122,6 +6200,13 @@ int CDECL msvcrt_longjmp(void *buf, int value) {
 #else
 	MsJmpBuf *jb = (MsJmpBuf *)buf;
 	uint32_t eax = value ? (uint32_t)value : 1;
+	if (jb->cookie == 0x56433230u && jb->unwindFunc) {
+		// _setjmp3 buffer: run the cleanups of the frames being skipped, as
+		// the MS CRT does before landing. Plain _setjmp buffers have no
+		// cookie and skip straight to the landing.
+		MSVCRT_LONGJMP_UNWIND_FN unwind = (MSVCRT_LONGJMP_UNWIND_FN)(uintptr_t)jb->unwindFunc;
+		call_MSVCRT_LONGJMP_UNWIND_FN(unwind, buf);
+	}
 	kernel32_landAt(jb->esp, jb->ebp, jb->eip, eax);
 	return 0;
 #endif
