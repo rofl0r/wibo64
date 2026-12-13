@@ -8,6 +8,7 @@
 #include "heap.h"
 #include "internal.h"
 #include "modules.h"
+#include "resources.h"
 #include "strutil.h"
 #include "types.h"
 
@@ -665,6 +666,117 @@ enum {
 	kFormatMessageArgumentArray = 0x00002000,
 };
 
+// One entry of an RT_MESSAGETABLE block. Ids are implicit by position from LowId.
+// Text is Length bytes total including this header, UTF-16 when Flags bit 0 is set.
+typedef struct {
+	uint16_t length;
+	uint16_t flags;
+} MessageResourceEntry;
+
+// Copies a message-table text into outWide. Returns the character count, or 0 with last error set.
+static DWORD copyMessageFromModule(HMODULE module, DWORD messageId, uint16_t language, LPWSTR outWide, DWORD outCount,
+								   bool allocateBuffer) {
+	ResourceIdentifier type = ResourceIdentifier_fromID(11);
+	ResourceIdentifier name = ResourceIdentifier_fromID(1);
+	Executable *exe = wibo_executableFromModule(module);
+	if (!exe) {
+		ResourceIdentifier_free(&type);
+		ResourceIdentifier_free(&name);
+		kernel32_setLastError(ERROR_RESOURCE_DATA_NOT_FOUND);
+		return 0;
+	}
+	ResourceLocation loc;
+	bool found = Executable_findResource(exe, &type, &name, &language, &loc);
+	ResourceIdentifier_free(&type);
+	ResourceIdentifier_free(&name);
+	if (!found) {
+		return 0;
+	}
+	const uint8_t *table = (const uint8_t *)loc.data;
+	uint32_t tableSize = loc.size;
+	if (tableSize < sizeof(uint32_t)) {
+		kernel32_setLastError(ERROR_RESOURCE_DATA_NOT_FOUND);
+		return 0;
+	}
+	uint32_t blockCount;
+	memcpy(&blockCount, table, sizeof(blockCount));
+	for (uint32_t block = 0; block < blockCount; block++) {
+		size_t indexAddress = sizeof(uint32_t) + (size_t)block * 12;
+		if (indexAddress + 12 > tableSize) {
+			break;
+		}
+		uint32_t lowId, highId, entryOffset;
+		memcpy(&lowId, table + indexAddress, 4);
+		memcpy(&highId, table + indexAddress + 4, 4);
+		memcpy(&entryOffset, table + indexAddress + 8, 4);
+		if (messageId < lowId || messageId > highId || entryOffset >= tableSize) {
+			continue;
+		}
+		size_t entryAddress = entryOffset;
+		for (uint32_t id = lowId; id <= highId; id++) {
+			if (entryAddress + sizeof(MessageResourceEntry) > tableSize) {
+				break;
+			}
+			MessageResourceEntry entry;
+			memcpy(&entry, table + entryAddress, sizeof(entry));
+			if (entry.length < sizeof(entry) || entryAddress + entry.length > tableSize) {
+				break;
+			}
+			if (id == messageId) {
+				const uint8_t *text = table + entryAddress + sizeof(entry);
+				size_t textBytes = entry.length - sizeof(entry);
+				size_t charCount;
+				uint16_t *wideText = NULL;
+				if (entry.flags & 1) {
+					charCount = textBytes / sizeof(uint16_t);
+				} else {
+					charCount = textBytes;
+					wideText = stringToWideString((const char *)text, textBytes);
+					text = (const uint8_t *)wideText;
+				}
+				// Strip trailing NUL padding. The caller appends its own terminator.
+				while (charCount > 0 && ((const uint16_t *)text)[charCount - 1] == 0) {
+					charCount--;
+				}
+				DWORD result;
+				if (allocateBuffer) {
+					uint16_t *copy = wibo_heap_guestMalloc((charCount + 1) * sizeof(uint16_t));
+					if (!copy) {
+						free(wideText);
+						kernel32_setLastError(ERROR_NOT_ENOUGH_MEMORY);
+						return 0;
+					}
+					memcpy(copy, text, charCount * sizeof(uint16_t));
+					copy[charCount] = 0;
+					*(GUEST_PTR *)outWide = toGuestPtr(copy);
+					result = (DWORD)charCount;
+				} else {
+					if (!outWide || outCount == 0) {
+						free(wideText);
+						kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+						return 0;
+					}
+					if (outCount <= charCount) {
+						memcpy(outWide, text, (outCount - 1) * sizeof(uint16_t));
+						outWide[outCount - 1] = 0;
+						free(wideText);
+						kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+						return 0;
+					}
+					memcpy(outWide, text, charCount * sizeof(uint16_t));
+					outWide[charCount] = 0;
+					result = (DWORD)charCount;
+				}
+				free(wideText);
+				return result;
+			}
+			entryAddress += (entry.length + 3u) & ~3u;
+		}
+	}
+	kernel32_setLastError(ERROR_RESOURCE_NAME_NOT_FOUND);
+	return 0;
+}
+
 // FORMAT_MESSAGE_FROM_SYSTEM text for codes with a Windows message. Host strerror text differs, so map the
 // common codes. Unknown codes fall back to strerror text for the same numeric value.
 static const char *systemMessageText(DWORD messageId) {
@@ -724,10 +836,51 @@ DWORD WINAPI FormatMessageA(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, 
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("FormatMessageA(%u, %p, %u, %u, %p, %u, %p)\n", dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer,
 			  nSize, Arguments);
-	(void)dwLanguageId;
 	(void)Arguments;
-
-	if (dwFlags & kFormatMessageAllocateBuffer) {
+	bool allocateBuffer = (dwFlags & kFormatMessageAllocateBuffer) != 0;
+	if (dwFlags & kFormatMessageFromHmodule) {
+		uint16_t language = (uint16_t)dwLanguageId;
+		uint16_t *wideCopy = NULL;
+		DWORD written =
+			copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, (LPWSTR)&wideCopy, 0, true);
+		if (written == 0) {
+			return 0;
+		}
+		if (allocateBuffer) {
+			char *narrow = wideStringToString(wideCopy, (int)written);
+			free(wideCopy);
+			if (!narrow) {
+				kernel32_setLastError(ERROR_NOT_ENOUGH_MEMORY);
+				return 0;
+			}
+			*(GUEST_PTR *)lpBuffer = toGuestPtr(narrow);
+			return written;
+		}
+		uint16_t *wide = wideCopy;
+		if (!lpBuffer || nSize == 0) {
+			free(wide);
+			kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+			return 0;
+		}
+		char *narrow = wideStringToString(wide, (int)written);
+		free(wide);
+		if (!narrow) {
+			kernel32_setLastError(ERROR_NOT_ENOUGH_MEMORY);
+			return 0;
+		}
+		size_t narrowLen = strlen(narrow);
+		if ((size_t)nSize <= narrowLen) {
+			memcpy(lpBuffer, narrow, nSize - 1);
+			lpBuffer[nSize - 1] = '\0';
+			free(narrow);
+			kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+			return 0;
+		}
+		memcpy(lpBuffer, narrow, narrowLen + 1);
+		free(narrow);
+		return (DWORD)narrowLen;
+	}
+	if (allocateBuffer) {
 		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
 		return 0;
 	}
@@ -764,10 +917,20 @@ DWORD WINAPI FormatMessageW(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, 
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("FormatMessageW(%u, %p, %u, %u, %p, %u, %p)\n", dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer,
 			  nSize, Arguments);
-	(void)dwLanguageId;
 	(void)Arguments;
-
-	if (dwFlags & kFormatMessageAllocateBuffer) {
+	bool allocateBuffer = (dwFlags & kFormatMessageAllocateBuffer) != 0;
+	if (dwFlags & kFormatMessageFromHmodule) {
+		uint16_t language = (uint16_t)dwLanguageId;
+		if (allocateBuffer) {
+			if (!lpBuffer) {
+				kernel32_setLastError(ERROR_INVALID_PARAMETER);
+				return 0;
+			}
+			return copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, lpBuffer, 0, true);
+		}
+		return copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, lpBuffer, nSize, false);
+	}
+	if (allocateBuffer) {
 		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
 		return 0;
 	}
