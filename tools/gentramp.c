@@ -35,7 +35,7 @@
 
 typedef enum { ARCH_X86, ARCH_X86_64 } Arch;
 
-typedef enum { CC_DEFAULT, CC_C, CC_STDCALL, CC_FASTCALL } CallConv;
+typedef enum { CC_DEFAULT, CC_C, CC_STDCALL, CC_FASTCALL, CC_THISCALL } CallConv;
 
 static Arch g_arch;
 static int g_win64;
@@ -54,6 +54,8 @@ static const char *ccName(CallConv cc) {
         return "X86_STDCALL";
     case CC_FASTCALL:
         return "X86_FASTCALL";
+    case CC_THISCALL:
+        return "X86_THISCALL";
     }
     return "?";
 }
@@ -650,6 +652,8 @@ static void parseAttributes(void) {
                 setAnnot(CC_STDCALL);
             else if (strEqQuoted(s, "CC:fastcall"))
                 setAnnot(CC_FASTCALL);
+            else if (strEqQuoted(s, "CC:thiscall"))
+                setAnnot(CC_THISCALL);
             else if (strEqQuoted(s, "CC:cdecl"))
                 setAnnot(CC_C);
             else if (strEqQuoted(s, "FRAME"))
@@ -1297,6 +1301,17 @@ static Layout computeLayout(Ty **args, int nargs, CallConv cc, Arch arch, long s
         }
         for (int i = argsStart; i < nargs; i++)
             pushStack(&b, args[i]);
+    } else if (arch == ARCH_X86 && cc == CC_THISCALL) {
+        /* MSVC thiscall: this in ECX, every other argument on the stack. Used for guest copy constructors. */
+        static const char *const kThisReg[] = {"ecx"};
+        b.gpr = kThisReg;
+        b.ngpr = 1;
+        for (int i = 0; i < nargs; i++) {
+            if (i == 0 && slotSize(args[i], arch) == 4 && b.gprIndex < b.ngpr)
+                pushReg(&b, args[i]);
+            else
+                pushStack(&b, args[i]);
+        }
     } else {
         for (int i = 0; i < nargs; i++) {
             int slot = slotSize(args[i], arch);
@@ -1470,13 +1485,22 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tand esp, ~%ld", align - 1);
 
     /* Publish the guest's errno before the shim runs. eax holds the source argument pointer, so it is
-     * saved around the hook. esp is 16-byte aligned here, so the pad keeps the call site aligned. */
+     * saved around the hook. esp is 16-byte aligned here, so the pad keeps the call site aligned. Guest
+     * register arguments (thiscall ECX) are likewise saved, since the hook may clobber them. */
     if (!h2g) {
+        int saveGuestRegs = 0;
+        for (int i = 0; i < f->nargs; i++)
+            if (!src.places[i].onStack)
+                saveGuestRegs = 1;
+        if (saveGuestRegs)
+            bline(o, "\tpush ecx\n\tpush edx");
         bline(o, "\tpush eax");
         bline(o, "\tsub esp, 12");
         bline(o, "\tcall SYMBOL_NAME(wibo_errnoGuestToHost)");
         bline(o, "\tadd esp, 12");
         bline(o, "\tpop eax");
+        if (saveGuestRegs)
+            bline(o, "\tpop edx\n\tpop ecx");
     }
 
     for (int i = 0; i < f->nargs; i++) {
@@ -1572,7 +1596,7 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tleave");
     }
 
-    if (f->sourceCc == CC_STDCALL && src.stackSize > 0)
+    if ((f->sourceCc == CC_STDCALL || f->sourceCc == CC_THISCALL) && src.stackSize > 0)
         bline(o, "\tret %ld", src.stackSize);
     else
         bline(o, "\tret");
@@ -1653,8 +1677,25 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
         for (int i = 0; i < f->nargs; i++) {
             const Place *t = &tgt.places[i];
             const Place *s = &src.places[i];
-            if (!t->onStack)
-                fatal("unexpected register argument %d of %s", i, f->name);
+            if (!t->onStack) {
+                /* Guest register argument (fastcall/thiscall): move the host register value in. Host SysV
+                 * registers rdi/rsi never alias the guest ecx/edx targets used by thiscall typedefs. */
+                char sr[16];
+                char tr[16];
+                if (!s->reg)
+                    fatal("guest register argument %d of %s needs a host register source", i, f->name);
+                /* Guest register places carry 32-bit names (ecx); x64Reg wants the 64-bit base name. */
+                if (!strcmp(t->reg, "ecx"))
+                    snprintf(tr, sizeof tr, "rcx");
+                else if (!strcmp(t->reg, "edx"))
+                    snprintf(tr, sizeof tr, "rdx");
+                else
+                    snprintf(tr, sizeof tr, "%s", t->reg);
+                x64Reg(r, tr, t->slot);
+                x64Reg(sr, s->reg, t->slot);
+                bline(o, "\tmov %s, %s", r, sr);
+                continue;
+            }
             if (s->onStack) {
                 x64Reg(r, "rax", t->slot);
                 bline(o, "\tmov %s, %s [r10+%ld]", r, x64Ptr(s->slot), s->stackOff);
@@ -1727,7 +1768,14 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tand rsp, ~%ld", align - 1);
     /* Publish the guest's errno to the host before the shim runs. This precedes the argument loads, so
      * it may clobber caller-saved registers. r10 holds the guest stack pointer, so it is saved on the stack,
-     * and rsp is restored from the saved copy after the call. */
+     * and rsp is restored from the saved copy after the call. Guest register arguments (thiscall ECX) are
+     * saved around the hook for the same reason. */
+    int saveGuestRegs64 = 0;
+    for (int i = 0; i < nslots; i++)
+        if (!src.places[i].onStack)
+            saveGuestRegs64 = 1;
+    if (saveGuestRegs64)
+        bline(o, "\tpush rcx\n\tpush rdx");
     bline(o, "\tpush r10");
     bline(o, "\tmov r10, rsp");
     bline(o, "\tand rsp, ~15");
@@ -1736,6 +1784,8 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     bline(o, "\tcall SYMBOL_NAME(wibo_errnoGuestToHost)");
     bline(o, "\tmov rsp, qword ptr [rsp]");
     bline(o, "\tpop r10");
+    if (saveGuestRegs64)
+        bline(o, "\tpop rdx\n\tpop rcx");
 
     for (int i = 0; i < nslots; i++) {
         const Place *t = &tgt.places[i];
@@ -1753,7 +1803,21 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
             }
             bline(o, "\tmov %s [rsp+%ld], %s", x64Ptr(t->slot), t->stackOff, r);
         } else if (t->reg) {
-            if (s->slot == 4 && t->slot == 8) {
+            if (!s->onStack && s->reg) {
+                /* Guest register argument (thiscall ECX) into a host register: move the 32-bit guest
+                 * register, zero-extending into the 64-bit host slot. */
+                char sr[16];
+                x64Reg(r, t->reg, s->slot);
+                if (!strcmp(s->reg, "ecx"))
+                    snprintf(sr, sizeof sr, "ecx");
+                else if (!strcmp(s->reg, "edx"))
+                    snprintf(sr, sizeof sr, "edx");
+                else
+                    snprintf(sr, sizeof sr, "%s", s->reg);
+                bline(o, "\tmov %s, %s", r, sr);
+                if (s->slot == 4 && t->slot == 8 && signExtended(arg))
+                    bline(o, "\tmovsxd %s, %s", t->reg, r);
+            } else if (s->slot == 4 && t->slot == 8) {
                 x64Reg(r, t->reg, s->slot);
                 bline(o, "\tmov %s, %s [r10+%ld]", r, x64Ptr(s->slot), s->stackOff);
                 if (signExtended(arg))
@@ -1790,7 +1854,7 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     bline(o, "\tpop edi");
     bline(o, "\tpop esi");
     bline(o, "\tpop ebp");
-    if (f->sourceCc == CC_STDCALL && src.stackSize > 0)
+    if ((f->sourceCc == CC_STDCALL || f->sourceCc == CC_THISCALL) && src.stackSize > 0)
         bline(o, "\tret %ld", src.stackSize);
     else
         bline(o, "\tret");
@@ -2040,7 +2104,7 @@ static void emitHeader(Buf *o, const Sig *funcs, size_t nf, const Sig *tds, size
         const char *ccAttr;
         if (g_arch == ARCH_X86_64)
             ccAttr = "";
-        else if (f->sourceCc == CC_STDCALL)
+        else if (f->sourceCc == CC_STDCALL || f->sourceCc == CC_THISCALL)
             ccAttr = "__attribute__((stdcall)) ";
         else if (f->sourceCc == CC_C)
             ccAttr = "__attribute__((cdecl)) ";
@@ -2431,6 +2495,12 @@ int main(int argc, char **argv) {
             {"msvcrt", "??2@YAPAXI@Z", "operator_new"},
             {"msvcrt", "??3@YAXPAX@Z", "operator_delete"},
             {"msvcrt", "??_7type_info@@6B@", "type_info_vftable"},
+            {"msvcrt", "?name@type_info@@QBEPBDXZ", "typeInfoName"},
+            {"msvcrt", "?raw_name@type_info@@QBEPBDXZ", "typeInfoRawName"},
+            {"msvcrt", "??8type_info@@QBEHABV0@@Z", "typeInfoEqual"},
+            {"msvcrt", "??9type_info@@QBEHABV0@@Z", "typeInfoNotEqual"},
+            {"msvcrt", "?before@type_info@@QBEHABV1@@Z", "typeInfoBefore"},
+            {"msvcrt", "_EH_prolog", "ehPrologAddress"},
         };
         for (size_t i = 0; i < sizeof kDefAliases / sizeof kDefAliases[0]; i++)
             if (!strcmp(dll, kDefAliases[i].dll))
