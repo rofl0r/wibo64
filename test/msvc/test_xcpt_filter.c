@@ -124,10 +124,9 @@ int main(void)
 		return 41;
 	ep.ExceptionRecord = &rec;
 
-	/* SIG_IGN resumes for every mapped signal (Wine disassembly and probe:
-	 * AV, illegal and privileged instructions, and FP faults all return -1).
-	 * wibo dispatchSignal intentionally differs for SIGSEGV/SIGILL; see
-	 * docs/unwinding.md. */
+	/* SIG_IGN resumes for every mapped signal: AV, illegal and FP faults
+	 * all return -1 (verified against genuine MSVC 6.0 msvcrt.dll and
+	 * Wine; see docs/unwinding.md). */
 	signal(SIGFPE, SIG_IGN);
 	rec.ExceptionCode = EXCEPTION_FLT_DIVIDE_BY_ZERO;
 	if (_XcptFilter(rec.ExceptionCode, &ep) != -1)

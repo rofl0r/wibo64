@@ -4542,10 +4542,12 @@ static int dispatchSignal(EXCEPTION_POINTERS *ep, int sig, int subcode) {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 	if (handler == MSVCRT_SIG_IGN) {
-		// Resuming after an ignored access violation or illegal instruction
-		// faults again on the same instruction, so those are passed on. Wine
-		// resumes in both cases.
-		return sig == MSVCRT_SIG_FPE ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+		// The MS CRT resumes for every mapped signal, including AV and
+		// illegal instructions (verified against a genuine MSVC 6.0
+		// msvcrt.dll: SIGSEGV/SIGILL/SIGFPE = SIG_IGN all return -1).
+		// Resuming a faulting instruction refaults there and again takes
+		// the same path, exactly as on Windows.
+		return EXCEPTION_CONTINUE_EXECUTION;
 	}
 	GUEST_PTR *cell = xcptInfoCell();
 	GUEST_PTR saved = *cell;
@@ -4557,8 +4559,21 @@ static int dispatchSignal(EXCEPTION_POINTERS *ep, int sig, int subcode) {
 
 static int xcptFilter(void *ptr) {
 	EXCEPTION_POINTERS *ep = ptr;
-	if (!ep || !ep->ExceptionRecord) {
-		return EXCEPTION_CONTINUE_SEARCH;
+	// A NULL pointers argument faults in the MS CRT (verified against a
+	// genuine MSVC 6.0 msvcrt.dll); keep the dereference so guest code
+	// passing NULL sees the same fault, not a silent search. A NULL
+	// ExceptionRecord inside a valid pointers block dispatches on the
+	// first argument instead: verified, _XcptFilter(AV, {NULL}) runs the
+	// SIGSEGV handler and returns -1.
+	if (!ep) {
+		(void)*(volatile unsigned char *)NULL;
+	}
+	if (!ep->ExceptionRecord) {
+		// The MS CRT falls through to UnhandledExceptionFilter here, not
+		// to a signal dispatch: with no top-level filter installed it
+		// returns that call's search result. A registered top-level
+		// filter receives the pointers block as-is.
+		return (int)UnhandledExceptionFilter(ep);
 	}
 	const EXCEPTION_RECORD *record = fromGuestPtr(ep->ExceptionRecord);
 	NTSTATUS code = (NTSTATUS)record->ExceptionCode;
@@ -4590,11 +4605,16 @@ int CDECL msvcrt__XcptFilter(NTSTATUS ex, void *ptr) {
 // __CppXcptFilter runs only for the C++ exception code passed as its
 // first argument; anything else continues the search without dispatching.
 // With the C++ code it defers to _XcptFilter, which dispatches on the
-// record code inside ptr and ignores its own first argument. Verified
-// against the Wine CRT disassembly (32-bit and 64-bit bodies match) and
-// by mismatched-argument probes: __CppXcptFilter(AV) never dispatches,
-// __CppXcptFilter(Cxx, AV-record) dispatches SIGSEGV, and a C++ record
-// code passes through in both filters because it has no signal mapping.
+// record code inside ptr and ignores its own first argument. The genuine
+// MSVC 6.0 msvcrt.dll (Office 2000 redist) has no __CppXcptFilter export;
+// it was added in VC7, where the Wine 32-bit and 64-bit bodies match and
+// mismatched-argument probes confirm: __CppXcptFilter(AV) never
+// dispatches, __CppXcptFilter(Cxx, AV-record) dispatches SIGSEGV, and a
+// C++ record code passes through in both filters (no signal mapping).
+// The _XcptFilter body it defers to is verified against that genuine
+// MSVC 6.0 binary: dispositions, the float subcode table, the NULL-record
+// fallthrough to UnhandledExceptionFilter, and the NULL-pointers fault
+// all match (see xcptFilter and dispatchSignal above).
 int CDECL msvcrt___CppXcptFilter(NTSTATUS ex, void *ptr) {
 	HOST_CONTEXT_GUARD();
 	if ((uint32_t)ex != kCxxExceptionCode) {

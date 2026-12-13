@@ -296,19 +296,26 @@ and runs the handler from `signal()`. `__pxcptinfoptrs()` returns the
 per-thread EXCEPTION_POINTERS cell that the handler reads. The cell is
 saved and restored around each dispatch.
 
-Deviations from Wine:
+Behavior, verified against a genuine MSVC 6.0 `msvcrt.dll` (the Office 2000
+redistributable copy, run side-by-side under wibo) and the Wine CRT:
 
-- A SIG_IGN disposition continues execution for SIGFPE and continues the
-  search for SIGSEGV and SIGILL. Wine resumes in every case, which would
-  loop on a faulting instruction.
+- A `SIG_IGN` disposition continues execution for every mapped signal
+  (SIGSEGV, SIGILL, SIGFPE), exactly as in the MS CRT. Resuming a faulting
+  instruction refaults there and takes the same path again. `SIG_DFL`
+  continues the search. The signal-name subcode mapping follows the MS
+  table: divide by zero 0x83, denormal 0x82, invalid operation 0x81,
+  overflow 0x84, stack check 0x8a, inexact 0x86, underflow 0x85.
+- `_XcptFilter` dispatches on the `ExceptionRecord` code inside the
+  pointers argument and ignores its own first argument. A NULL pointers
+  argument faults, as in the MS CRT. A NULL `ExceptionRecord` falls
+  through to `UnhandledExceptionFilter`.
 - `__CppXcptFilter` runs only when its first argument is the C++ code
   (0xE06D7363); any other value continues the search without dispatching.
-  With the C++ code it defers to `_XcptFilter`, which dispatches on the
-  `ExceptionRecord` code inside the pointers argument and ignores its
-  own first argument. Verified against the Wine CRT disassembly
-  (32-bit and 64-bit bodies match) and by mismatched-argument probes.
-  A C++ record code passes through in both filters because it has no
-  signal mapping.
+  With the C++ code it defers to `_XcptFilter`. The genuine MSVC 6.0
+  `msvcrt.dll` has no `__CppXcptFilter` export (added in VC7, where Wine
+  bodies match 32-bit and 64-bit); the gate above follows the Wine
+  disassembly and mismatched-argument probes. A C++ record code passes
+  through in both filters because it has no signal mapping.
 
 ## Win64 guests (PE32+, wibo64 on x86_64)
 
