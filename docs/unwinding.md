@@ -234,8 +234,11 @@ The VC6 x86 layout, as CL emits it:
   executable guest page (`ehPrologAddress` in `dll/msvcrt.c`). It returns
   with `EBP` at the return slot, the saved caller EBP stored there, the
   registration at `EBP-12`, and only `EAX` clobbered. The stub avoids
-  `lea ebp`/`lea esp`: in allocated pages under wibo those encodings
-  disturbed ESP in probes, while `add ebp,4` behaved. CL 6 `/O1` and `/O2`
+  `lea ebp`/`lea esp` (it uses `add ebp,4` and a pushed return copy).
+  Session 3 probes saw those encodings disturb ESP in allocated pages;
+  session 4 could not reproduce that on current HEAD across direct
+  calls, thread entry and lea frames with import calls. The avoidance
+  stays as-is. CL 6 `/O1` and `/O2`
   drop the try block around a reference `dynamic_cast` (verified in the
   `/FA` listing), so `test_rtti.cpp` is built at `/Od` only.
 

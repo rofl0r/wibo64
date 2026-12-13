@@ -198,21 +198,20 @@ MSVC 6 `Include` for `windows.h`, as before.
 
 - cl, link, lib, ml (assembles COFF objects), dumpbin /HEADERS and
   undname now work under the default wibo32. undname demangles via the
-  new __unDName subset in dll/msvcrt.c. dumpbin /HEADERS output differs
-  from Wine only by a stray '%' at the start of the data-directory
-  lines (still open, cosmetic).
+  new __unDName subset in dll/msvcrt.c. dumpbin /HEADERS output matches
+  Wine byte for byte apart from line endings (fixed in session update
+  4: the MS CRT drops an incomplete trailing conversion, and LINK's
+  pooled format string ends in a bare '%').
 - editbin works through the new builtin imagehlp module
   (ImageNtHeader, CheckSumMappedFile, MapFileAndCheckSum).
 - nmake parses makefiles and its up-to-date path exits 0. Recipe
   execution needs a command processor (COMSPEC/cmd.exe), which wibo
   does not provide. feof/ferror now publish MS FILE _flag bits, which
   nmake's lexer needs at end of file.
-- rc.exe /? works. Real compiles still abort in the CRT cleanup in
-  rc.exe itself: the second SetConsoleCtrlHandler call in its CRT
-  init helper jumps through a zeroed esi after the RCDLL worker
-  returns. The clobber happens inside the worker's HeapDestroy
-  cleanup (slot 0x7ffef1f4 changes between HeapDestroy and the next
-  VirtualQuery). Still open.
+- rc.exe works (fixed in session update 4). The cleanup crash was the
+  _setjmp3 captured-esp bug: longjmp landed with the arguments already
+  cleaned, esp drifted by 8, and the RCDLL worker's saved esi was
+  overwritten. swscanf and _wcsupr were also missing.
 
 ## Session update 3 (C++ exception handling, PE32)
 
@@ -234,9 +233,37 @@ Done on `translate-to-c`:
   libc headers in the sandbox).
 - Known wibo quirk found while probing: `lea ebp`/`lea esp` in
   VirtualAlloc'd pages disturbed ESP (works in normal image code).
-  The stub avoids LEA for EBP/ESP. Not root-caused.
+  The stub avoids LEA for EBP/ESP. Not root-caused there; see session
+  update 4: the anomaly does not reproduce on current HEAD.
 
 Still open from the handover: IP-to-state maps abort (CL 6 /O1 and /O2
-fixtures never produce one), exit and collided unwinds are fatal,
-64-bit `longjmp` aborts, and the dumpbin `%` prefix and rc.exe cleanup
-crash from session update 2.
+fixtures never produce one), exit and collided unwinds are fatal, and
+64-bit `longjmp` aborts.
+
+## Session update 4 (dumpbin '%', rc.exe, lea probes)
+
+Done on `translate-to-c`:
+
+- dumpbin `%`: LINK pools its format strings, so the data-directory
+  format ends with a bare `%` before the NUL. `formatMs` appended the
+  incomplete spec. The MS CRT drops an incomplete conversion at the
+  end of the format (verified against Wine's msvcrt: `"A%"` prints
+  `A`, `"X%5"` prints `X`). `link -dump /HEADERS` now matches Wine
+  byte for byte apart from line endings.
+- rc.exe: `_setjmp3` captured esp with the argument bytes already
+  added, so `longjmp` landed 8 bytes high and the RCDLL worker's
+  saved esi was overwritten by the cookie-check call's return
+  address. Fixed in `kernel32_guestCallerRegs`. `swscanf` and
+  `_wcsupr`/`_wcslwr` were missing and are now implemented. rc
+  compiles a resource byte-identically to Wine, and the no-argument
+  form prints RC1107 with exit 1.
+- lea probes: the session-3 anomaly (`lea ebp`/`lea esp` in
+  VirtualAlloc'd pages disturbing ESP) does not reproduce on current
+  HEAD. Direct calls, thread entry, lea-esp frames with import calls
+  and lea-ebp-then-import all match Wine for disp8/disp32, dest
+  eax/ebp/esp, base ebp/esp, at 0x110000 and 0x60000000. The
+  `__EH_prolog` stub keeps its `add ebp,4` form; nothing was changed
+  there. If the anomaly resurfaces, the probe programs from this
+  session are the starting point.
+- Suites: MSVC 6 and 7.1 fixture suites pass. `make test` and
+  `make wibo64.test` were re-run after the fixes (see below).
