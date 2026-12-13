@@ -7,6 +7,7 @@
 
 // mingw's stdio.h binds sscanf to its own statically linked implementation, so the msvcrt export is looked up by name.
 typedef int(__cdecl *SscanfFn)(const char *, const char *, ...);
+typedef int(__cdecl *SwscanfFn)(const wchar_t *, const wchar_t *, ...);
 
 int main(void) {
 	HMODULE msvcrt = LoadLibraryA("msvcrt.dll");
@@ -64,6 +65,26 @@ int main(void) {
 
 	TEST_CHECK_EQ(1, sscanf_ms("1 2", "%d", &a));
 	TEST_CHECK_EQ(1, a);
+
+	SwscanfFn swscanf_ms = (SwscanfFn)(void *)GetProcAddress(msvcrt, "swscanf");
+	TEST_CHECK(swscanf_ms != NULL);
+	wchar_t wword[16] = {0};
+	wchar_t wset[16] = {0};
+
+	TEST_CHECK_EQ(3, swscanf_ms(L"10 0x1f -7", L"%d %i %d", &a, &b, &cc));
+	TEST_CHECK_EQ(10, a);
+	TEST_CHECK_EQ(0x1f, b);
+	TEST_CHECK_EQ(-7, cc);
+
+	TEST_CHECK_EQ(2, swscanf_ms(L"  hello  world", L"%15s %15s", wword, wset));
+	TEST_CHECK(wcscmp(wword, L"hello") == 0);
+	TEST_CHECK(wcscmp(wset, L"world") == 0);
+
+	TEST_CHECK_EQ(1, swscanf_ms(L"ff", L"%x", &a));
+	TEST_CHECK_EQ(0xff, a);
+
+	TEST_CHECK_EQ(0, swscanf_ms(L"abc", L"%d", &a));
+	TEST_CHECK_EQ(EOF, swscanf_ms(L"", L"%d", &a));
 
 	return 0;
 }

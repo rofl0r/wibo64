@@ -1318,6 +1318,30 @@ LPWSTR CDECL msvcrt_wcsdup(LPCWSTR str) {
 	return duplicateGuestWideString(str);
 }
 
+LPWSTR CDECL msvcrt__wcsupr(LPWSTR str) {
+	HOST_CONTEXT_GUARD();
+	if (!str) {
+		errno = EINVAL;
+		return NULL;
+	}
+	for (LPWSTR p = str; *p; p++) {
+		*p = (WCHAR)towupper((wint_t)*p);
+	}
+	return str;
+}
+
+LPWSTR CDECL msvcrt__wcslwr(LPWSTR str) {
+	HOST_CONTEXT_GUARD();
+	if (!str) {
+		errno = EINVAL;
+		return NULL;
+	}
+	for (LPWSTR p = str; *p; p++) {
+		*p = (WCHAR)towlower((wint_t)*p);
+	}
+	return str;
+}
+
 static int wideCaseCompare(LPCWSTR a, LPCWSTR b) {
 	for (;; a++, b++) {
 		WCHAR ca = (WCHAR)towlower(*a);
@@ -1563,8 +1587,10 @@ int CDECL_VARARG msvcrt__swprintf(LPWSTR buf, LPCWSTR format, ...) {
 // consumed characters, which is what %n stores.
 typedef struct {
 	const char *s;
+	const WCHAR *ws;
 	FILE *f;
 	size_t pos;
+	int wide;
 } ScanIn;
 
 static int scanPeek(ScanIn *in) {
@@ -1574,6 +1600,9 @@ static int scanPeek(ScanIn *in) {
 			ungetc(c, in->f);
 		}
 		return c;
+	}
+	if (in->ws) {
+		return in->ws[in->pos] ? in->ws[in->pos] & 0xFF : EOF;
 	}
 	return in->s[in->pos] ? (unsigned char)in->s[in->pos] : EOF;
 }
@@ -1712,6 +1741,10 @@ static int scanCore(ScanIn *in, LPCSTR fmt, ArgSource *src) {
 		if (!conv) {
 			return assigned;
 		}
+		bool wideStr = in->wide && conv != 'S';
+		if (bytes == 2 && (conv == 's' || conv == 'c')) {
+			wideStr = in->wide;
+		}
 		if (conv == 'n') {
 			if (!suppress) {
 				storeScanned(nextArg(src), in->pos, bytes);
@@ -1788,7 +1821,11 @@ static int scanCore(ScanIn *in, LPCSTR fmt, ArgSource *src) {
 					break;
 				}
 				if (target) {
-					((char *)(uintptr_t)target)[i] = (char)ch;
+					if (wideStr) {
+						((WCHAR *)(uintptr_t)target)[i] = (WCHAR)ch;
+					} else {
+						((char *)(uintptr_t)target)[i] = (char)ch;
+					}
 				}
 			}
 			if (!suppress) {
@@ -1798,19 +1835,26 @@ static int scanCore(ScanIn *in, LPCSTR fmt, ArgSource *src) {
 		}
 		case 's': {
 			uint64_t target = suppress ? 0 : nextArg(src);
-			char *dst = (char *)(uintptr_t)target;
 			size_t limit = width > 0 ? (size_t)width : SIZE_MAX;
 			size_t i = 0;
 			int ch;
 			while (i < limit && (ch = scanPeek(in)) != EOF && !isspace(ch)) {
 				scanGet(in);
-				if (dst) {
-					dst[i] = (char)ch;
+				if (target) {
+					if (wideStr) {
+						((WCHAR *)(uintptr_t)target)[i] = (WCHAR)ch;
+					} else {
+						((char *)(uintptr_t)target)[i] = (char)ch;
+					}
 				}
 				i++;
 			}
-			if (dst) {
-				dst[i] = '\0';
+			if (target) {
+				if (wideStr) {
+					((WCHAR *)(uintptr_t)target)[i] = 0;
+				} else {
+					((char *)(uintptr_t)target)[i] = '\0';
+				}
 			}
 			if (!suppress) {
 				assigned++;
@@ -1845,22 +1889,29 @@ static int scanCore(ScanIn *in, LPCSTR fmt, ArgSource *src) {
 				return assigned;
 			}
 			uint64_t target = suppress ? 0 : nextArg(src);
-			char *dst = (char *)(uintptr_t)target;
 			size_t limit = width > 0 ? (size_t)width : SIZE_MAX;
 			size_t i = 0;
 			int ch;
 			while (i < limit && (ch = scanPeek(in)) != EOF && set[ch] != negate) {
 				scanGet(in);
-				if (dst) {
-					dst[i] = (char)ch;
+				if (target) {
+					if (wideStr) {
+						((WCHAR *)(uintptr_t)target)[i] = (WCHAR)ch;
+					} else {
+						((char *)(uintptr_t)target)[i] = (char)ch;
+					}
 				}
 				i++;
 			}
 			if (i == 0) {
 				return assigned;
 			}
-			if (dst) {
-				dst[i] = '\0';
+			if (target) {
+				if (wideStr) {
+					((WCHAR *)(uintptr_t)target)[i] = 0;
+				} else {
+					((char *)(uintptr_t)target)[i] = '\0';
+				}
 			}
 			if (!suppress) {
 				assigned++;
@@ -1928,6 +1979,60 @@ int CDECL msvcrt_vsscanf(LPCSTR str, LPCSTR format, void *ap) {
 	ScanIn in = {.s = str, .f = NULL, .pos = 0};
 	ArgSource src = {.host = NULL, .ms = ap};
 	return scanCore(&in, format, &src);
+}
+
+int CDECL_VARARG msvcrt_swscanf(LPCWSTR str, LPCWSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
+	va_list ap;
+	va_start(ap, format);
+	ScanIn in = {.s = NULL, .ws = str, .f = NULL, .pos = 0, .wide = 1};
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = scanCore(&in, narrowFmt, &src);
+	va_end(ap);
+	free(narrowFmt);
+	return n;
+}
+
+int CDECL msvcrt_vswscanf(LPCWSTR str, LPCWSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
+	ScanIn in = {.s = NULL, .ws = str, .f = NULL, .pos = 0, .wide = 1};
+	ArgSource src = {.host = NULL, .ms = ap};
+	int n = scanCore(&in, narrowFmt, &src);
+	free(narrowFmt);
+	return n;
+}
+
+int CDECL_VARARG msvcrt_fwscanf(void *stream, LPCWSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f) {
+		errno = EINVAL;
+		return EOF;
+	}
+	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
+	va_list ap;
+	va_start(ap, format);
+	ScanIn in = {.s = NULL, .f = f, .pos = 0, .wide = 1};
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = scanCore(&in, narrowFmt, &src);
+	va_end(ap);
+	free(narrowFmt);
+	return n;
+}
+
+int CDECL_VARARG msvcrt_wscanf(LPCWSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
+	va_list ap;
+	va_start(ap, format);
+	ScanIn in = {.s = NULL, .f = stdin, .pos = 0, .wide = 1};
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = scanCore(&in, narrowFmt, &src);
+	va_end(ap);
+	free(narrowFmt);
+	return n;
 }
 
 int CDECL_VARARG msvcrt_scanf(LPCSTR format, ...) {

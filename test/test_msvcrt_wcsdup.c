@@ -27,5 +27,12 @@ int main(void) {
 	TEST_CHECK(_wcsicmp(L"abc", L"abcd") < 0);
 	TEST_CHECK_EQ(0, _wcsicmp(L"", L""));
 
+	WCHAR mixed[] = L"aBc9!z";
+	TEST_CHECK_EQ(mixed, _wcsupr(mixed));
+	TEST_CHECK_EQ(0, wcscmp(mixed, L"ABC9!Z"));
+	TEST_CHECK_EQ(mixed, _wcslwr(mixed));
+	TEST_CHECK_EQ(0, wcscmp(mixed, L"abc9!z"));
+	TEST_CHECK(_wcsupr(NULL) == NULL);
+
 	return 0;
 }
