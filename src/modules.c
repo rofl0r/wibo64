@@ -493,8 +493,10 @@ typedef struct {
 	uint32_t Characteristics;
 } TlsDirectoryFields;
 
-static const size_t kMinTlsDirectorySize32 = offsetof(ImageTlsDirectory32, SizeOfZeroFill);
-static const size_t kMinTlsDirectorySize64 = offsetof(ImageTlsDirectory64, SizeOfZeroFill);
+// PellesC emits a 24-byte TLS directory (Start, End, Index only). Fields past the
+// directory size stay zero. The minimum must cover AddressOfIndex.
+static const size_t kMinTlsDirectorySize32 = offsetof(ImageTlsDirectory32, AddressOfCallBacks);
+static const size_t kMinTlsDirectorySize64 = offsetof(ImageTlsDirectory64, AddressOfCallBacks);
 
 static uintptr_t resolveModuleAddress(const Executable *exec, uintptr_t address) {
 	if (address == 0) {
