@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "context64.h"
 #include "errhandlingapi.h"
 #include "errors.h"
 #include "handles.h"
@@ -339,6 +340,13 @@ void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax);
 // longjmp cleanups (_seh_longjmp_unwind / __CxxLongjmpUnwind), which abandon
 // every frame above the setjmp frame. A zero target unwinds the whole chain.
 void kernel32_longjmpUnwind(uint32_t targetRegistration);
+#endif
+#if defined(WIBO_GUEST64)
+// Captures the innermost guest caller's context for PE32+ setjmp. Returns
+// false when called outside a guest call.
+bool kernel32_guestCallerContext64(WiboWin64Context *ctx);
+// Resumes guest code at ctx (longjmp landing), discarding host frames.
+void kernel32_landAt64(const WiboWin64Context *ctx);
 #endif
 
 _Noreturn static inline void kernel32_exitInternal(DWORD exitCode) {

@@ -6155,6 +6155,82 @@ LPWSTR CDECL msvcrt__ultow(unsigned long value, LPWSTR buf, int radix) {
 	return buf;
 }
 
+#if defined(WIBO_GUEST64)
+// PE32+ jmp_buf (_JUMP_BUFFER): callee-saved registers, then rsp/rip of the
+// continuation, plus the frame registration used by EH cleanups on longjmp.
+typedef struct {
+	uint64_t rbx;
+	uint64_t rbp;
+	uint64_t rsi;
+	uint64_t rdi;
+	uint64_t r12;
+	uint64_t r13;
+	uint64_t r14;
+	uint64_t r15;
+	uint64_t rsp;
+	uint64_t rip;
+	uint64_t registration;
+	uint64_t tryLevel;
+	uint64_t cookie;
+	uint64_t unwindFunc;
+	uint64_t unwindData[6];
+} MsJmpBuf64;
+
+static void setjmp64Capture(void *buf, void *registrationArg) {
+	MsJmpBuf64 *jb = (MsJmpBuf64 *)buf;
+	WiboWin64Context ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	if (!kernel32_guestCallerContext64(&ctx)) {
+		memset(jb, 0, sizeof(*jb));
+		return;
+	}
+	jb->rbx = ctx.Rbx;
+	jb->rbp = ctx.Rbp;
+	jb->rsi = ctx.Rsi;
+	jb->rdi = ctx.Rdi;
+	jb->r12 = ctx.R12;
+	jb->r13 = ctx.R13;
+	jb->r14 = ctx.R14;
+	jb->r15 = ctx.R15;
+	// guestCallContext sets Rsp just past the call record, which already
+	// points past the return address the call pushed. Resuming there is
+	// exactly the state just after _setjmp returns.
+	jb->rsp = ctx.Rsp;
+	jb->rip = ctx.Rip;
+	jb->registration = registrationArg ? (uint64_t)(uintptr_t)registrationArg
+									   : (uint64_t)(uintptr_t)currentThreadTeb->Tib.ExceptionList;
+	jb->tryLevel = 0;
+	jb->cookie = 0x56433230ull;
+	jb->unwindFunc = 0;
+	memset(jb->unwindData, 0, sizeof jb->unwindData);
+}
+
+int CDECL msvcrt__setjmp(void *buf) {
+	HOST_CONTEXT_GUARD();
+	setjmp64Capture(buf, NULL);
+	return 0;
+}
+
+int CDECL msvcrt__setjmpex(void *buf, void *registration) {
+	HOST_CONTEXT_GUARD();
+	setjmp64Capture(buf, registration);
+	return 0;
+}
+#else
+// PE32 guests never call the PE32+ forms, but the generated thunks reference
+// both symbols on every build. Provide inert stubs there.
+int CDECL msvcrt__setjmp(void *buf) {
+	(void)buf;
+	return 0;
+}
+
+int CDECL msvcrt__setjmpex(void *buf, void *registration) {
+	(void)buf;
+	(void)registration;
+	return 0;
+}
+#endif
+
 int CDECL msvcrt__setjmp3(void *buf, int init) {
 	HOST_CONTEXT_GUARD();
 #if defined(WIBO_GUEST64)
@@ -6193,9 +6269,22 @@ int CDECL msvcrt__setjmp3(void *buf, int init) {
 int CDECL msvcrt_longjmp(void *buf, int value) {
 	HOST_CONTEXT_GUARD();
 #if defined(WIBO_GUEST64)
-	(void)buf;
-	(void)value;
-	fprintf(stderr, "wibo: longjmp is not supported for 64-bit guests\n");
+	const MsJmpBuf64 *jb = (const MsJmpBuf64 *)buf;
+	WiboWin64Context ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.ContextFlags = CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_INTEGER;
+	ctx.Rip = jb->rip;
+	ctx.Rsp = jb->rsp;
+	ctx.Rbp = jb->rbp;
+	ctx.Rbx = jb->rbx;
+	ctx.Rsi = jb->rsi;
+	ctx.Rdi = jb->rdi;
+	ctx.R12 = jb->r12;
+	ctx.R13 = jb->r13;
+	ctx.R14 = jb->r14;
+	ctx.R15 = jb->r15;
+	ctx.Rax = value ? (uint64_t)(uint32_t)value : 1;
+	kernel32_landAt64(&ctx);
 	_exit(1);
 #else
 	MsJmpBuf *jb = (MsJmpBuf *)buf;

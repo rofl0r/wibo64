@@ -107,6 +107,10 @@ int CDECL msvcrt__cputws(LPCWSTR buf);
 int CDECL msvcrt_clock(void);
 void CDECL msvcrt__resetstkoflw(void);
 int CDECL msvcrt__setjmp3(void *buf, int init);
+// PE32+ setjmp/longjmp (Win64 guest ABI). _setjmp captures the caller context;
+// _setjmpex takes the same buffer plus an exception-registration argument.
+int CDECL msvcrt__setjmp(void *buf);
+int CDECL msvcrt__setjmpex(void *buf, void *registration);
 int CDECL msvcrt_longjmp(void *buf, int value);
 LPWSTR CDECL msvcrt__ultow(unsigned long value, LPWSTR buf, int radix);
 int CDECL msvcrt__vscprintf(LPCSTR format, void *ap);
