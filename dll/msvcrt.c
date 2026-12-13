@@ -196,6 +196,41 @@ static long streamIndex(void *stream) {
 	return (long)((p - base) / MSVCRT_FILE_SIZE);
 }
 
+// Guest FILE fields at MS offsets. feof/ferror and fileno are macros in MS
+// headers, so guest code reads _flag and _file directly from the slot.
+#ifdef WIBO_GUEST64
+#define MS_FILE_FLAG_OFF 24
+#define MS_FILE_FD_OFF 28
+#else
+#define MS_FILE_FLAG_OFF 12
+#define MS_FILE_FD_OFF 16
+#endif
+#define MS_IOEOF 0x0010
+#define MS_IOERR 0x0020
+
+static FILE *hostStream(void *stream);
+
+static void syncStreamFlags(void *stream) {
+	long idx = streamIndex(stream);
+	if (idx < 0) {
+		return;
+	}
+	FILE *f = hostStream(stream);
+	if (!f) {
+		return;
+	}
+	unsigned char *slot = g_iob + idx * MSVCRT_FILE_SIZE;
+	int *flag = (int *)(void *)(slot + MS_FILE_FLAG_OFF);
+	int *fd = (int *)(void *)(slot + MS_FILE_FD_OFF);
+	*fd = fileno(f);
+	if (feof(f)) {
+		*flag |= MS_IOEOF;
+	}
+	if (ferror(f)) {
+		*flag |= MS_IOERR;
+	}
+}
+
 static FILE *hostStream(void *stream) {
 	long idx = streamIndex(stream);
 	switch (idx) {
@@ -1984,13 +2019,17 @@ int CDECL msvcrt_fflush(void *stream) {
 SIZE_T CDECL msvcrt_fread(void *buf, SIZE_T size, SIZE_T count, void *stream) {
 	HOST_CONTEXT_GUARD();
 	FILE *f = hostStream(stream);
-	return f ? fread(buf, size, count, f) : 0;
+	size_t n = f ? fread(buf, size, count, f) : 0;
+	if (f) syncStreamFlags(stream);
+	return n;
 }
 
 LPSTR CDECL msvcrt_fgets(LPSTR buf, int n, void *stream) {
 	HOST_CONTEXT_GUARD();
 	FILE *f = hostStream(stream);
-	return f ? fgets(buf, n, f) : NULL;
+	char *rc = f ? fgets(buf, n, f) : NULL;
+	if (f) syncStreamFlags(stream);
+	return rc;
 }
 
 int CDECL msvcrt_fputs(LPCSTR str, void *stream) {
@@ -2007,6 +2046,7 @@ int CDECL msvcrt_fgetwc(void *stream) {
 		return EOF;
 	}
 	int c = fgetc(f);
+	syncStreamFlags(stream);
 	return c == EOF ? EOF : (unsigned char)c;
 }
 
@@ -2097,13 +2137,17 @@ int CDECL msvcrt_putws(LPCWSTR buf) {
 int CDECL msvcrt_fgetc(void *stream) {
 	HOST_CONTEXT_GUARD();
 	FILE *f = hostStream(stream);
-	return f ? fgetc(f) : EOF;
+	int c = f ? fgetc(f) : EOF;
+	if (f) syncStreamFlags(stream);
+	return c;
 }
 
 int CDECL msvcrt_getc(void *stream) {
 	HOST_CONTEXT_GUARD();
 	FILE *f = hostStream(stream);
-	return f ? fgetc(f) : EOF;
+	int c = f ? fgetc(f) : EOF;
+	if (f) syncStreamFlags(stream);
+	return c;
 }
 
 int CDECL msvcrt_ungetc(int ch, void *stream) {
@@ -2117,7 +2161,9 @@ int CDECL msvcrt_ungetc(int ch, void *stream) {
 int CDECL msvcrt_fseek(void *stream, LONG offset, int origin) {
 	HOST_CONTEXT_GUARD();
 	FILE *f = hostStream(stream);
-	return f ? fseek(f, (long)offset, origin) : -1;
+	int rc = f ? fseek(f, (long)offset, origin) : -1;
+	if (f) syncStreamFlags(stream);
+	return rc;
 }
 
 LONG CDECL msvcrt_ftell(void *stream) {
@@ -2131,6 +2177,7 @@ void CDECL msvcrt_rewind(void *stream) {
 	FILE *f = hostStream(stream);
 	if (f) {
 		rewind(f);
+		syncStreamFlags(stream);
 	}
 }
 
@@ -2151,6 +2198,12 @@ void CDECL msvcrt_clearerr(void *stream) {
 	FILE *f = hostStream(stream);
 	if (f) {
 		clearerr(f);
+		// clearerr drops EOF/ERR from the guest flag word as well.
+		long idx = streamIndex(stream);
+		if (idx >= 0) {
+			int *flag = (int *)(void *)(g_iob + idx * MSVCRT_FILE_SIZE + MS_FILE_FLAG_OFF);
+			*flag &= ~(MS_IOEOF | MS_IOERR);
+		}
 	}
 }
 
@@ -2186,7 +2239,9 @@ int CDECL msvcrt_putc(int ch, void *stream) {
 int CDECL msvcrt__filbuf(void *stream) {
 	HOST_CONTEXT_GUARD();
 	FILE *f = hostStream(stream);
-	return f ? fgetc(f) : EOF;
+	int c = f ? fgetc(f) : EOF;
+	if (f) syncStreamFlags(stream);
+	return c;
 }
 
 int CDECL msvcrt__flsbuf(int ch, void *stream) {
