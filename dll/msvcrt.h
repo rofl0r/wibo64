@@ -10,6 +10,8 @@ typedef void(_CC_CDECL *MSVCRT_SIGHANDLER)(int);
 typedef void(_CC_CDECL *MSVCRT_FPE_HANDLER)(int, int);
 // SEH filter, handler and finally bodies: prologue-less code addressing locals as [ebp-N]; see docs/unwinding.md.
 typedef int(_CC_CDECL _CC_FRAME *MSVCRT_FRAME_FN)(unsigned int frame);
+// MSVC thiscall copy constructor: this in ECX, the source object on the stack, callee cleans the stack argument.
+typedef void(_CC_THISCALL *MSVCRT_THIS_FN)(unsigned int dst, const void *src);
 
 // Msvcrt subset shared by wibo64 (PE32+ guests) and wibo32 (PE32 guests).
 // Export names are these identifiers with the "msvcrt_" prefix stripped. FILE*
@@ -333,6 +335,16 @@ int CDECL msvcrt__except_handler3(void *record, void *frame, void *context, void
 // MSVC C++ EH. The export names are __CxxFrameHandler (cdecl) and _CxxThrowException (stdcall, 8 bytes of args).
 int CDECL msvcrt___CxxFrameHandler(void *record, void *frame, void *context, void *dispatch);
 void WINAPI msvcrt__CxxThrowException(void *object, void *throwInfo);
+// type_info members and __RTDynamicCast (PE32 RTTI and dynamic_cast). See dll/msvcrt.c.
+const char *_CC_THISCALL msvcrt_typeInfoName(void *self);
+const char *_CC_THISCALL msvcrt_typeInfoRawName(void *self);
+int _CC_THISCALL msvcrt_typeInfoEqual(void *self, const void *other);
+int _CC_THISCALL msvcrt_typeInfoNotEqual(void *self, const void *other);
+int _CC_THISCALL msvcrt_typeInfoBefore(void *self, const void *other);
+void *CDECL msvcrt___RTDynamicCast(void *inPtr, int inOffset, const void *from, const void *to, unsigned int flags);
+// RTTI exception vftable slots, stored as guest function pointers by dll/msvcrt.c.
+void _CC_THISCALL msvcrt_rttiDeletingDtor(void *self, const void *flags);
+const char *_CC_THISCALL msvcrt_rttiWhat(void *self);
 // LINK.EXE imports this for undecorating names. It returns the name undecorated and unchanged; see docs/unwinding.md.
 char *CDECL msvcrt___unDName(char *outputString, const char *name, int maxStringLength, void *pAlloc, void *pFree,
 							 unsigned short flags);

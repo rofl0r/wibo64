@@ -663,6 +663,8 @@ static void initCtypeTable(void) {
 	g_pctype = toGuestPtr(g_pctypeTable);
 }
 
+static void *ehPrologAddress(void);
+
 static void *msvcrtDataByName(const char *name) {
 	if (strcmp(name, "_commode") == 0) {
 		return &g_commode;
@@ -695,7 +697,56 @@ static void *msvcrtDataByName(const char *name) {
 	if (strcmp(name, "??_7type_info@@6B@") == 0) {
 		return g_typeInfoVftable;
 	}
+	if (strcmp(name, "_EH_prolog") == 0) {
+		return ehPrologAddress();
+	}
 	return NULL;
+}
+
+// VC6 __EH_prolog as a guest-code stub in an executable guest page. Contract (from CL /O1 output and
+// Wine's _EH_prolog): EAX holds the handler stub. On return EBP is the entry stack pointer (the return
+// slot), [EBP] holds the caller's saved EBP, the registration {prev, handler, trylevel} sits at
+// EBP-12 with ESP = EBP-12, fs:[0] points at it, and only EAX is clobbered. The R-4 saved-esp slot is
+// the caller's first push after the return. The return address is copied below the registration
+// because the saved EBP overwrites its slot.
+static void *ehPrologAddress(void) {
+#if defined(WIBO_GUEST64)
+	return NULL;
+#else
+	static void *cached;
+	if (cached) {
+		return cached;
+	}
+	static const unsigned char kCode[] = {
+		0x55,			  // push ebp
+		0x89, 0xE5,		  // mov ebp, esp
+		0x83, 0xC5, 0x04,	  // add ebp, 4
+		0xFF, 0x75, 0x00,	  // push dword ptr [ebp] (return address)
+		0x50,			  // push eax (handler)
+		0x8B, 0x45, 0xF8,	  // mov eax, [ebp-8] (return copy)
+		0x89, 0x45, 0xF0,	  // mov [ebp-16], eax (return slot)
+		0x8B, 0x45, 0xF4,	  // mov eax, [ebp-12] (handler)
+		0x89, 0x45, 0xF8,	  // mov [ebp-8], eax
+		0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, // mov eax, fs:[0]
+		0x89, 0x45, 0xF4,	  // mov [ebp-12], eax (prev)
+		0x8B, 0x45, 0xFC,	  // mov eax, [ebp-4] (saved ebp)
+		0x89, 0x45, 0x00,	  // mov [ebp], eax
+		0xC7, 0x45, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, // mov dword ptr [ebp-4], -1 (trylevel)
+		0x8D, 0x45, 0xF4,	  // lea eax, [ebp-12]
+		0x64, 0xA3, 0x00, 0x00, 0x00, 0x00, // mov fs:[0], eax
+		0xFF, 0x75, 0xF0,	  // push dword ptr [ebp-16]
+		0x33, 0xC0,		  // xor eax, eax
+		0xC3};			  // ret
+	size_t size = 0x1000;
+	unsigned char *page = NULL;
+	if (wibo_heap_virtualAlloc((void **)&page, &size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+							   MEM_PRIVATE) != VmStatus_Success || !page) {
+		return NULL;
+	}
+	memcpy(page, kCode, sizeof kCode);
+	cached = page;
+	return cached;
+#endif
 }
 
 static void *msvcrtResolveByName(const char *name) {
@@ -703,6 +754,19 @@ static void *msvcrtResolveByName(const char *name) {
 		return msvcrtThunkByName("operator_new");
 	if (strcmp(name, "??3@YAXPAX@Z") == 0)
 		return msvcrtThunkByName("operator_delete");
+	// type_info members. The thiscall thunks marshal ECX into the first SysV argument.
+	if (strcmp(name, "?name@type_info@@QBEPBDXZ") == 0)
+		return msvcrtThunkByName("typeInfoName");
+	if (strcmp(name, "?raw_name@type_info@@QBEPBDXZ") == 0)
+		return msvcrtThunkByName("typeInfoRawName");
+	if (strcmp(name, "??8type_info@@QBEHABV0@@Z") == 0)
+		return msvcrtThunkByName("typeInfoEqual");
+	if (strcmp(name, "??9type_info@@QBEHABV0@@Z") == 0)
+		return msvcrtThunkByName("typeInfoNotEqual");
+	if (strcmp(name, "?before@type_info@@QBEHABV1@@Z") == 0)
+		return msvcrtThunkByName("typeInfoBefore");
+	if (strcmp(name, "__RTDynamicCast") == 0)
+		return msvcrtThunkByName("__RTDynamicCast");
 	void *data = msvcrtDataByName(name);
 	return data ? data : msvcrtThunkByName(name);
 }
@@ -3026,7 +3090,7 @@ int CDECL msvcrt__except_handler3(void *record, void *frame, void *context, void
 #endif
 }
 
-// MSVC C++ EH (VC6 layout, /Od). The magic values are shared by both guest widths.
+// MSVC C++ EH (VC6 layout, /Od and /O1 via __EH_prolog). The magic values are shared by both guest widths.
 static const uint32_t kCxxMagic = 0x19930520u;
 static const uint32_t kCxxExceptionCode = 0xE06D7363u;
 
@@ -3123,6 +3187,7 @@ static const WiboCxxFuncInfo *cxxFuncInfo(uint32_t frame) {
 	}
 	// An IP-to-state map means the trylevel stores cannot be trusted alone. Unwinding without it would
 	// silently skip or repeat destructors, so refuse here, where both the search and the unwind start.
+	// CL6 /O1 and /O2 output for the fixtures checked here has no map; the abort stays for other shapes.
 	if (fi->nIpMapEntries) {
 		fprintf(stderr, "wibo: C++ function with an IP-to-state map (/O2 output) is not supported\n");
 		abort();
@@ -3210,6 +3275,17 @@ typedef struct {
 	WiboCxxCatch catchInfo;
 } WiboCxxLanding;
 
+// Applies the PMD in ct to an object pointer. pmdVBase is the offset of the vbptr in the complete
+// object and pmdDisp the vbtable byte offset of the virtual base; pmdVBase == -1 means no virtual step.
+static uint32_t cxxAdjustPointer(const WiboCxxCatchableType *ct, uint32_t obj) {
+	uint32_t adjusted = obj + (uint32_t)ct->pmdThis;
+	if (ct->pmdVBase >= 0) {
+		uint32_t vbtableAddr = *(const uint32_t *)(uintptr_t)(obj + (uint32_t)ct->pmdVBase);
+		adjusted += *(const int32_t *)(uintptr_t)(vbtableAddr + (uint32_t)ct->pmdDisp);
+	}
+	return adjusted;
+}
+
 // Runs as the unwind hook, once the frames below the target have unwound. The object is copied before the
 // destructors run, since it may live in a frame that they reuse. The catch funclet returns the EIP to resume at.
 static uint32_t cxxEnterCatch(void *arg) {
@@ -3219,16 +3295,52 @@ static uint32_t cxxEnterCatch(void *arg) {
 	uint32_t ebp = frame + kCxxEbpBias;
 	const WiboCxxHandlerType *handler = c->handler;
 
+	// The catch copy is delivered after the try-range destructors run: their funclets reuse stack slots
+	// below EBP, including the catch variable slot. Adjusted/snapshotted values are computed first because
+	// the exception object may live in a frame those destructors overwrite.
+	uint32_t dst = 0;
+	uint32_t adjusted = landing->object;
+	uint32_t adjustedPointee = 0;
+	void *snapshot = NULL;
+	// A pointer catch is one whose handler type name starts with ".P" (".PAUBase@@", ".PAX"); simple
+	// types such as double (".N") carry properties bit 0 as well but are copied by value, not adjusted.
+	bool pointerCatch = false;
+	if (handler->pType) {
+		const char *handlerName = (const char *)(uintptr_t)(handler->pType + 8);
+		pointerCatch = handlerName[0] == '.' && handlerName[1] == 'P';
+	}
 	if (c->catchable && handler->dispCatchObj) {
-		uint32_t dst = ebp + (uint32_t)handler->dispCatchObj;
-		if (handler->adjectives & kCxxHandlerReference) {
-			*(uint32_t *)(uintptr_t)dst = landing->object;
-		} else {
-			memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)landing->object,
-				   (size_t)c->catchable->sizeOrOffset);
+		dst = ebp + (uint32_t)handler->dispCatchObj;
+		adjusted = cxxAdjustPointer(c->catchable, landing->object);
+		if (!(handler->adjectives & kCxxHandlerReference) && !pointerCatch) {
+			snapshot = guestAlloc((size_t)c->catchable->sizeOrOffset ? (size_t)c->catchable->sizeOrOffset : 1);
+			if (snapshot) {
+				memcpy(snapshot, (const void *)(uintptr_t)adjusted, (size_t)c->catchable->sizeOrOffset);
+			}
+		} else if (pointerCatch) {
+			uint32_t pointee = *(const uint32_t *)(uintptr_t)landing->object;
+			adjustedPointee = pointee ? cxxAdjustPointer(c->catchable, pointee) : pointee;
 		}
 	}
 	cxxRunActions(frame, c->fi, c->tryBlock->tryLow, c->tryBlock->tryHigh);
+	if (c->catchable && handler->dispCatchObj) {
+		if (handler->adjectives & kCxxHandlerReference) {
+			*(uint32_t *)(uintptr_t)dst = adjusted;
+		} else if (pointerCatch) {
+			// Pointer catch: the thrown value is a pointer into the object, so the PMD moves the pointee
+			// and the adjusted pointer is what gets copied.
+			*(uint32_t *)(uintptr_t)dst = adjustedPointee;
+		} else if (c->catchable->copyFunction) {
+			call_MSVCRT_THIS_FN((MSVCRT_THIS_FN)(uintptr_t)c->catchable->copyFunction, dst,
+								snapshot ? snapshot : (const void *)(uintptr_t)adjusted);
+		} else {
+			memcpy((void *)(uintptr_t)dst, snapshot ? snapshot : (const void *)(uintptr_t)adjusted,
+				   (size_t)c->catchable->sizeOrOffset);
+		}
+		if (snapshot) {
+			guestFree(snapshot);
+		}
+	}
 	currentThreadTeb->Tib.ExceptionList = frame;
 	return (uint32_t)call_MSVCRT_FRAME_FN((MSVCRT_FRAME_FN)(uintptr_t)handler->handler, ebp);
 }
@@ -3287,6 +3399,8 @@ void WINAPI msvcrt__CxxThrowException(void *object, void *throwInfo) {
 		EXCEPTION_RECORD record;
 		memset(&record, 0, sizeof(record));
 		record.ExceptionCode = kCxxExceptionCode;
+		// /O1 catch funclets read this record from R-8 and take the catch path only when flags == 1.
+		record.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
 		record.NumberParameters = 3;
 		record.ExceptionInformation[0] = kCxxMagic;
 		record.ExceptionInformation[1] = obj;
@@ -3807,6 +3921,325 @@ char *CDECL msvcrt___unDName(char *outputString, const char *name, int maxString
 	outputString[len] = '\0';
 	return outputString;
 }
+
+// Demangles a TypeDescriptor name (".?AVDerived@@" or ".PAUBase@@") for type_info::name. A leading dot is
+// skipped and the rest is parsed as a type; anything the subset demangler cannot parse stays verbatim.
+static bool demangleTypeName(const char *name, char *out, size_t cap) {
+	out[0] = 0;
+	if (!name || !cap) {
+		return false;
+	}
+	const char *p = name[0] == '.' ? name + 1 : name;
+	// Class TD names carry a "?A" prefix after the dot (".?AVDerived@@"); skip both markers.
+	if (p[0] == '?') {
+		p++;
+		if (p[0] == 'A') {
+			p++;
+		}
+	}
+	DemangleState st = {0};
+	st.p = p;
+	char buf[512];
+	if (!demType(&st, buf, sizeof buf) || st.failed) {
+		return false;
+	}
+	snprintf(out, cap, "%s", buf);
+	return true;
+}
+
+// PE32 type_info layout: {pVFTable, _m_data (cached demangled name), _m_d_name[]}. The data exports are
+// PE32-only; wibo64 guests use their own CRT RTTI through the guest handler path.
+static const char *typeInfoRawNameImpl(const void *self) {
+	return (const char *)self + 2 * sizeof(GUEST_PTR);
+}
+
+const char *CDECL msvcrt_typeInfoRawName(void *self) {
+	HOST_CONTEXT_GUARD();
+	return typeInfoRawNameImpl(self);
+}
+
+const char *CDECL msvcrt_typeInfoName(void *self) {
+	HOST_CONTEXT_GUARD();
+	GUEST_PTR *selfWords = self;
+	char *cached = (char *)(uintptr_t)selfWords[1];
+	if (cached) {
+		return cached;
+	}
+	const char *raw = typeInfoRawNameImpl(self);
+	char demangled[512];
+	const char *result = raw;
+	static __thread char *t_nameSlots[64];
+	static __thread size_t t_nameSlotCount;
+	if (demangleTypeName(raw, demangled, sizeof demangled)) {
+		result = demangled;
+	}
+	char *copy = guestAlloc(strlen(result) + 1);
+	if (!copy) {
+		return raw;
+	}
+	strcpy(copy, result);
+	if (t_nameSlotCount < sizeof t_nameSlots / sizeof t_nameSlots[0]) {
+		t_nameSlots[t_nameSlotCount++] = copy;
+	}
+	selfWords[1] = (GUEST_PTR)(uintptr_t)copy;
+	return copy;
+}
+
+int CDECL msvcrt_typeInfoEqual(void *self, const void *other) {
+	HOST_CONTEXT_GUARD();
+	return (self == other || !strcmp(typeInfoRawNameImpl(self), typeInfoRawNameImpl(other))) ? 1 : 0;
+}
+
+int CDECL msvcrt_typeInfoNotEqual(void *self, const void *other) {
+	HOST_CONTEXT_GUARD();
+	return msvcrt_typeInfoEqual(self, other) ? 0 : 1;
+}
+
+int CDECL msvcrt_typeInfoBefore(void *self, const void *other) {
+	HOST_CONTEXT_GUARD();
+	return strcmp(typeInfoRawNameImpl(self), typeInfoRawNameImpl(other)) < 0 ? 1 : 0;
+}
+
+#if !defined(WIBO_GUEST64)
+
+// RTTI descriptors as CL6 emits them. A BaseClassDescriptor is {pClassType, PMD} with the PMD walking
+// mdisp/pdisp/vdisp exactly as in the catch adjustment, and a ClassHierarchyDescriptor is
+// {signature, attributes, numBaseClasses, pBaseClassArray} pointing at the BCD array. The complete
+// object locator is {signature, offset, cdOffset, pTypeDescriptor, pClassDescriptor}; offset locates
+// the complete object from a secondary-base pointer.
+typedef struct {
+	uint32_t pClassType;
+	uint32_t reserved;
+	int32_t mdisp;
+	int32_t pdisp;
+	int32_t vdisp;
+} WiboBaseClassDescriptor;
+
+typedef struct {
+	uint32_t signature;
+	uint32_t attributes;
+	uint32_t numBaseClasses;
+	uint32_t pBaseClassArray;
+} WiboClassHierarchyDescriptor;
+
+typedef struct {
+	uint32_t signature;
+	int32_t offset;
+	int32_t cdOffset;
+	uint32_t pTypeDescriptor;
+	uint32_t pClassDescriptor;
+} WiboCompleteObjectLocator;
+
+static uint32_t rttiAdjust(const WiboBaseClassDescriptor *bcd, uint32_t obj) {
+	uint32_t adjusted = obj + (uint32_t)bcd->mdisp;
+	if (bcd->pdisp >= 0) {
+		uint32_t vbtableAddr = *(const uint32_t *)(uintptr_t)(obj + (uint32_t)bcd->pdisp);
+		adjusted += *(const int32_t *)(uintptr_t)(vbtableAddr + (uint32_t)bcd->vdisp);
+	}
+	return adjusted;
+}
+
+// Finds target among the bases of the class whose COL is col, returning the adjusted pointer relative to
+// the complete object. The caller locates the complete object with the COL offset field.
+typedef struct {
+	uint32_t properties;
+	uint32_t pType;
+	int32_t pmdThis;
+	int32_t pmdVBase;
+	int32_t pmdDisp;
+	int32_t sizeOrOffset;
+	uint32_t copyFunction;
+} WiboRttiCatchable;
+
+static uint32_t g_badCastVftable[4];
+static uint32_t g_badTypeidVftable[4];
+static uint32_t g_nonRttiObjectVftable[4];
+static uint32_t g_exceptionVftable[4];
+static uint32_t g_typeInfoCtorVftable[4];
+
+static bool rttiFindBase(uint32_t completeObj, const WiboCompleteObjectLocator *col, uint32_t targetTd,
+						 uint32_t *adjustedOut) {
+	const WiboClassHierarchyDescriptor *chd =
+		(const WiboClassHierarchyDescriptor *)(uintptr_t)col->pClassDescriptor;
+	if (!chd || !chd->numBaseClasses || !chd->pBaseClassArray) {
+		return false;
+	}
+	const uint32_t *array = (const uint32_t *)(uintptr_t)chd->pBaseClassArray;
+	for (uint32_t i = 0; i < chd->numBaseClasses; i++) {
+		const WiboBaseClassDescriptor *bcd = (const WiboBaseClassDescriptor *)(uintptr_t)array[i];
+		if (bcd && bcd->pClassType == targetTd) {
+			*adjustedOut = rttiAdjust(bcd, completeObj);
+			return true;
+		}
+	}
+	return false;
+}
+
+// RTTI exception descriptors in guest memory. Catch matching is by TypeDescriptor name at +8, and the
+// thrown object's vftable must be guest-addressable because guest code calls through it.
+typedef struct {
+	uint32_t vfptr;
+	uint32_t spare;
+	char name[32];
+} WiboTypeDescriptorStorage;
+
+static WiboTypeDescriptorStorage *g_badCastTd;
+static WiboTypeDescriptorStorage *g_badTypeidTd;
+static WiboTypeDescriptorStorage *g_nonRttiObjectTd;
+static WiboTypeDescriptorStorage *g_exceptionTd;
+static uint32_t *g_badCastVftableGuest;
+static uint32_t *g_badTypeidVftableGuest;
+static uint32_t *g_nonRttiObjectVftableGuest;
+static uint32_t *g_exceptionVftableGuest;
+static WiboCxxThrowInfo *g_badCastThrowInfo;
+static WiboCxxThrowInfo *g_badTypeidThrowInfo;
+
+static WiboTypeDescriptorStorage *rttiMakeTd(const char *name, uint32_t *vftableGuest) {
+	WiboTypeDescriptorStorage *td = guestAlloc(sizeof *td);
+	if (!td) {
+		return NULL;
+	}
+	td->vfptr = (uint32_t)(uintptr_t)vftableGuest;
+	strcpy(td->name, name);
+	return td;
+}
+
+static WiboCxxThrowInfo *rttiMakeThrowInfo(WiboTypeDescriptorStorage *td) {
+	WiboRttiCatchable *catchable = guestAlloc(sizeof *catchable);
+	uint32_t *array = guestAlloc(2 * sizeof(uint32_t));
+	WiboCxxThrowInfo *ti = guestAlloc(sizeof *ti);
+	if (!catchable || !array || !ti) {
+		return ti;
+	}
+	catchable->pType = (uint32_t)(uintptr_t)td;
+	catchable->pmdThis = 0;
+	catchable->pmdVBase = -1;
+	catchable->pmdDisp = 0;
+	catchable->sizeOrOffset = 12;
+	array[0] = 1;
+	array[1] = (uint32_t)(uintptr_t)catchable;
+	ti->pCatchableTypeArray = (uint32_t)(uintptr_t)array;
+	return ti;
+}
+
+void _CC_THISCALL msvcrt_rttiDeletingDtor(void *self, const void *flags) {
+	HOST_CONTEXT_GUARD();
+	if ((uintptr_t)flags & 1u) {
+		msvcrt_operator_delete(self);
+	}
+}
+
+const char *_CC_THISCALL msvcrt_rttiWhat(void *self) {
+	HOST_CONTEXT_GUARD();
+	const char *name = *(const char *const *)(uintptr_t)((const uint32_t *)self + 1);
+	return name ? name : "Unknown exception";
+}
+
+static void rttiInitDescriptors(void) {
+	static bool initialized;
+	if (initialized) {
+		return;
+	}
+	initialized = true;
+	g_badCastVftableGuest = guestAlloc(4 * sizeof(uint32_t));
+	g_badTypeidVftableGuest = guestAlloc(4 * sizeof(uint32_t));
+	g_nonRttiObjectVftableGuest = guestAlloc(4 * sizeof(uint32_t));
+	g_exceptionVftableGuest = guestAlloc(4 * sizeof(uint32_t));
+	g_badCastTd = rttiMakeTd(".?AVbad_cast@@", g_badCastVftableGuest);
+	g_badTypeidTd = rttiMakeTd(".?AVbad_typeid@@", g_badTypeidVftableGuest);
+	g_nonRttiObjectTd = rttiMakeTd(".?AV__non_rtti_object@@", g_nonRttiObjectVftableGuest);
+	g_exceptionTd = rttiMakeTd(".?AVexception@@", g_exceptionVftableGuest);
+	g_badCastThrowInfo = rttiMakeThrowInfo(g_badCastTd);
+	g_badTypeidThrowInfo = rttiMakeThrowInfo(g_badTypeidTd);
+	// Guest vftable slots: [0] scalar deleting destructor, [1] exception::what. Guest code calls
+	// through both, so the entries are the guest-to-host thunks for the host helpers above.
+	uint32_t deletingDtor = (uint32_t)(uintptr_t)msvcrtThunkByName("rttiDeletingDtor");
+	uint32_t whatFn = (uint32_t)(uintptr_t)msvcrtThunkByName("rttiWhat");
+	uint32_t *vftables[4] = {g_badCastVftableGuest, g_badTypeidVftableGuest, g_nonRttiObjectVftableGuest,
+							 g_exceptionVftableGuest};
+	for (size_t i = 0; i < 4; i++) {
+		if (vftables[i]) {
+			vftables[i][0] = deletingDtor;
+			vftables[i][1] = whatFn;
+		}
+	}
+}
+
+static uint32_t *rttiExceptionObject(const char *message, uint32_t *vftableGuest) {
+	uint32_t *obj = guestAlloc(12);
+	if (!obj) {
+		return NULL;
+	}
+	char *copy = guestAlloc(strlen(message) + 1);
+	if (copy) {
+		strcpy(copy, message);
+	}
+	obj[0] = (uint32_t)(uintptr_t)vftableGuest;
+	obj[1] = (uint32_t)(uintptr_t)copy;
+	obj[2] = 0;
+	return obj;
+}
+
+static void throwRttiException(bool isBadCast) {
+	rttiInitDescriptors();
+	uint32_t *obj = rttiExceptionObject(isBadCast ? "Bad dynamic_cast!" : "Bad typeid!",
+										isBadCast ? g_badCastVftableGuest : g_badTypeidVftableGuest);
+	WiboCxxThrowInfo *ti = isBadCast ? g_badCastThrowInfo : g_badTypeidThrowInfo;
+	msvcrt__CxxThrowException(obj, ti);
+	abort();
+}
+
+void *CDECL msvcrt___RTDynamicCast(void *inPtr, int inOffset, const void *from, const void *to, unsigned int flags) {
+	HOST_CONTEXT_GUARD();
+	uint32_t ptr = (uint32_t)(uintptr_t)inPtr;
+	if (!ptr) {
+		return NULL;
+	}
+	(void)from;
+	// inOffset is the offset of the vftable slot from the start of the FROM subobject; the COL offset
+	// then locates the complete object from that subobject. Zero covers the common primary-base case.
+	uint32_t vfptrSlot = ptr + (uint32_t)inOffset;
+	uint32_t vfptr = *(const uint32_t *)(uintptr_t)vfptrSlot;
+	uint32_t colAddr = *(const uint32_t *)(uintptr_t)(vfptr - sizeof(uint32_t));
+	const WiboCompleteObjectLocator *col = (const WiboCompleteObjectLocator *)(uintptr_t)colAddr;
+	uint32_t completeObj = ptr - (uint32_t)col->offset;
+	uint32_t targetTd = (uint32_t)(uintptr_t)to;
+	if (col->pTypeDescriptor == targetTd) {
+		return (void *)(uintptr_t)completeObj;
+	}
+	uint32_t adjusted = 0;
+	if (rttiFindBase(completeObj, col, targetTd, &adjusted)) {
+		return (void *)(uintptr_t)adjusted;
+	}
+	if (flags & 1u) {
+		throwRttiException(true);
+	}
+	return NULL;
+}
+#else
+void _CC_THISCALL msvcrt_rttiDeletingDtor(void *self, const void *flags) {
+	HOST_CONTEXT_GUARD();
+	(void)self;
+	(void)flags;
+}
+
+const char *_CC_THISCALL msvcrt_rttiWhat(void *self) {
+	HOST_CONTEXT_GUARD();
+	(void)self;
+	return "Unknown exception";
+}
+
+void *CDECL msvcrt___RTDynamicCast(void *inPtr, int inOffset, const void *from, const void *to,
+							 unsigned int flags) {
+	HOST_CONTEXT_GUARD();
+	(void)inPtr;
+	(void)inOffset;
+	(void)from;
+	(void)to;
+	(void)flags;
+	return NULL;
+}
+#endif
 
 int CDECL msvcrt____mb_cur_max_func(void) {
 	HOST_CONTEXT_GUARD();
