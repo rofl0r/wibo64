@@ -940,6 +940,12 @@ void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame) {
 			(unsigned long long)targetFrame);
 	_exit(1);
 }
+
+void kernel32_longjmpUnwind(uint32_t targetRegistration) {
+	(void)targetRegistration;
+	fprintf(stderr, "wibo: longjmp unwind is not supported on this host\n");
+	_exit(1);
+}
 #else
 // Link records from tools/gentramp.c. Each g2h call pushes one onto the host stack, and TEB.GuestCallFrame chains
 // them innermost first. A record covers the guest stack from guestSp up to boundary, the guest seam of the enclosing
@@ -1122,7 +1128,7 @@ static bool g_unwinding;
 __attribute__((no_stack_protector)) static bool runUnwindHandlers(TEB *teb, GuestExceptionFrame *staged,
 																 uintptr_t target) {
 	GUEST_PTR frame = teb->Tib.ExceptionList;
-	while ((uintptr_t)frame != target) {
+	while ((uintptr_t)frame != target && frame != (GUEST_PTR)-1 && frame != 0) {
 		const EXCEPTION_REGISTRATION *registration = (const EXCEPTION_REGISTRATION *)(uintptr_t)frame;
 		GUEST_PTR next = registration->Next;
 		teb->Tib.ExceptionList = next;
@@ -1301,6 +1307,59 @@ void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame) {
 		unwindFailed("a handler did not continue the search", targetFrame);
 	}
 	record->ExceptionFlags &= ~EXCEPTION_UNWINDING;
+}
+
+// Unwind handlers for every registration above the setjmp target, innermost
+// first. The staged record carries EXCEPTION_UNWINDING (without
+// EXCEPTION_TARGET_UNWIND, which would suppress EH3 __finally scopes) so
+// handlers (EH3, CxxFrameHandler) run their cleanups and return
+// ContinueSearch; the target frame itself is left registered and live.
+__attribute__((no_stack_protector)) void kernel32_longjmpUnwind(uint32_t targetRegistration) {
+	TEB *teb = currentThreadTeb;
+	if ((uintptr_t)teb->Tib.ExceptionList == (uintptr_t)targetRegistration) {
+		return;
+	}
+	EXCEPTION_RECORD record;
+	memset(&record, 0, sizeof(record));
+	record.ExceptionCode = STATUS_UNWIND;
+	record.ExceptionFlags = EXCEPTION_UNWINDING;
+	CONTEXT ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+	const GuestLink *link = teb->GuestCallFrame;
+	if (!link) {
+		return;
+	}
+	const uint32_t *slots = (const uint32_t *)(uintptr_t)link->guestSp;
+	ctx.Ebp = slots[kRaiseSlotEbp / 4];
+	ctx.Eip = slots[kRaiseSlotEip / 4];
+	ctx.Esp = (uint32_t)(link->guestSp + kRaiseSlotEsp);
+	linkGuestRegs(link, &ctx.Ebx, &ctx.Esi, &ctx.Edi);
+	GuestExceptionFrame *staged = stageGuestExceptionFrame(teb, &record, &ctx);
+	if (!staged) {
+		return;
+	}
+	// A target that is not on the chain (for example a stale
+	// _setjmp3 buffer) must not walk off the end: stop at the chain end
+	// instead. runUnwindHandlers already stops at -1/0.
+	if (targetRegistration != 0 && targetRegistration != 0xFFFFFFFFu) {
+		uint32_t frame = (uint32_t)teb->Tib.ExceptionList;
+		bool found = false;
+		for (int depth = 0; frame != 0xFFFFFFFFu && frame != 0 && depth < 65536; depth++) {
+			if (frame == targetRegistration) { found = true; break; }
+			frame = *(const uint32_t *)(uintptr_t)frame;
+		}
+		if (!found) {
+			targetRegistration = 0xFFFFFFFFu;
+		}
+	}
+	void *savedSp = teb->CurrentStackPointer;
+	teb->CurrentStackPointer = staged;
+	if (!runUnwindHandlers(teb, staged, (uintptr_t)targetRegistration)) {
+		teb->CurrentStackPointer = savedSp;
+		unwindFailed("a handler did not continue the search during longjmp unwind", targetRegistration);
+	}
+	teb->CurrentStackPointer = savedSp;
 }
 #endif
 
