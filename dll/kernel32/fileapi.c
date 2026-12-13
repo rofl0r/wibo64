@@ -1860,6 +1860,31 @@ DWORD WINAPI GetFileSize(HANDLE hFile, LPDWORD lpFileSizeHigh) {
 	return (DWORD)(uSize & 0xFFFFFFFFu);
 }
 
+BOOL WINAPI GetFileSizeEx(HANDLE hFile, PLARGE_INTEGER lpFileSize) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("GetFileSizeEx(%p, %p)\n", hFile, lpFileSize);
+	if (!lpFileSize) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	ObjectBase *base = Handles_getWithFlag(wibo_handles(), hFile, Of_File, NULL);
+	if (!base || !FsObject_valid((FsObject *)base)) {
+		if (base) {
+			ObjectBase_unref(base);
+		}
+		kernel32_setLastError(ERROR_INVALID_HANDLE);
+		return FALSE;
+	}
+	off_t size = lseek(((FileObject *)base)->base.fd, 0, SEEK_END);
+	ObjectBase_unref(base);
+	if (size < 0) {
+		kernel32_setLastErrorFromErrno();
+		return FALSE;
+	}
+	lpFileSize->QuadPart = (int64_t)size;
+	return TRUE;
+}
+
 static bool assignFileTime(LPFILETIME target, const struct timespec *spec) {
 	if (!target) {
 		return true;
@@ -2034,6 +2059,139 @@ BOOL WINAPI GetFileInformationByHandle(HANDLE hFile, LPBY_HANDLE_FILE_INFORMATIO
 	lpFileInformation->nNumberOfLinks = 1;
 	lpFileInformation->nFileIndexHigh = 0;
 	lpFileInformation->nFileIndexLow = 0;
+	return TRUE;
+}
+
+enum {
+	kFileBasicInfo = 0,
+	kFileStandardInfo = 1,
+	kFileNameInfo = 2,
+	kFileAttributeTagInfo = 9,
+	kFileIdInfo = 18,
+};
+
+typedef struct {
+	FILETIME creationTime;
+	FILETIME lastAccessTime;
+	FILETIME lastWriteTime;
+	FILETIME changeTime;
+	DWORD fileAttributes;
+} GuestFileBasicInfo;
+
+typedef struct {
+	int64_t allocationSize;
+	int64_t endOfFile;
+	DWORD numberOfLinks;
+	BOOLEAN deletePending;
+	BOOLEAN directory;
+} GuestFileStandardInfo;
+
+typedef struct {
+	DWORD fileAttributes;
+	DWORD reparseTag;
+} GuestFileAttributeTagInfo;
+
+typedef struct {
+	uint64_t volumeSerialNumber;
+	uint64_t fileId[2];
+} GuestFileIdInfo;
+
+BOOL WINAPI GetFileInformationByHandleEx(HANDLE hFile, int fileInformationClass, LPVOID lpFileInformation,
+										 DWORD dwBufferSize) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("GetFileInformationByHandleEx(%p, %d, %p, %u)\n", hFile, fileInformationClass, lpFileInformation,
+			  dwBufferSize);
+	if (!lpFileInformation || dwBufferSize == 0) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	size_t needed = 0;
+	switch (fileInformationClass) {
+	case kFileBasicInfo:
+		needed = sizeof(GuestFileBasicInfo);
+		break;
+	case kFileStandardInfo:
+		needed = sizeof(GuestFileStandardInfo);
+		break;
+	case kFileNameInfo:
+		needed = sizeof(DWORD);
+		break;
+	case kFileAttributeTagInfo:
+		needed = sizeof(GuestFileAttributeTagInfo);
+		break;
+	case kFileIdInfo:
+		needed = sizeof(GuestFileIdInfo);
+		break;
+	default:
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	if (dwBufferSize < needed) {
+		kernel32_setLastError(ERROR_BAD_LENGTH);
+		return FALSE;
+	}
+	ObjectBase *base = Handles_getWithFlag(wibo_handles(), hFile, Of_File, NULL);
+	if (!base || !FsObject_valid((FsObject *)base)) {
+		if (base) {
+			ObjectBase_unref(base);
+		}
+		kernel32_setLastError(ERROR_INVALID_HANDLE);
+		return FALSE;
+	}
+	FileObject *file = (FileObject *)base;
+	struct stat st = {0};
+	if (fstat(file->base.fd, &st) != 0) {
+		kernel32_setLastErrorFromErrno();
+		ObjectBase_unref(base);
+		return FALSE;
+	}
+	ObjectBase_unref(base);
+	bool isDirectory = S_ISDIR(st.st_mode) != 0;
+	switch (fileInformationClass) {
+	case kFileBasicInfo: {
+		GuestFileBasicInfo *info = (GuestFileBasicInfo *)lpFileInformation;
+		toFileTime(changeTimespec(&st), &info->creationTime);
+		toFileTime(accessTimespec(&st), &info->lastAccessTime);
+		toFileTime(modifyTimespec(&st), &info->lastWriteTime);
+		toFileTime(modifyTimespec(&st), &info->changeTime);
+		info->fileAttributes = buildFileAttributes(&st, isDirectory);
+		break;
+	}
+	case kFileStandardInfo: {
+		GuestFileStandardInfo *info = (GuestFileStandardInfo *)lpFileInformation;
+		int64_t size = S_ISREG(st.st_mode) ? (int64_t)st.st_size : 0;
+		info->allocationSize = (size + 4095) & ~(int64_t)4095;
+		if (S_ISREG(st.st_mode) && size == 0) {
+			info->allocationSize = 0;
+		}
+		info->endOfFile = size;
+		info->numberOfLinks = (DWORD)st.st_nlink;
+		info->deletePending = FALSE;
+		info->directory = isDirectory ? TRUE : FALSE;
+		break;
+	}
+	case kFileNameInfo: {
+		// No path is stored with the handle. Report an empty name; callers that need it use the path APIs.
+		memset(lpFileInformation, 0, sizeof(DWORD));
+		break;
+	}
+	case kFileAttributeTagInfo: {
+		GuestFileAttributeTagInfo *info = (GuestFileAttributeTagInfo *)lpFileInformation;
+		info->fileAttributes = buildFileAttributes(&st, isDirectory);
+		info->reparseTag = 0;
+		break;
+	}
+	case kFileIdInfo: {
+		GuestFileIdInfo *info = (GuestFileIdInfo *)lpFileInformation;
+		info->volumeSerialNumber = 0;
+		info->fileId[0] = (uint64_t)st.st_ino;
+		info->fileId[1] = 0;
+		break;
+	}
+	default:
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
 	return TRUE;
 }
 
