@@ -36,7 +36,12 @@
 // Codegen annotation for a guest callback whose single argument is a frame pointer loaded into EBP before the call
 #define _CC_FRAME WIBO_ANNOTATE("FRAME")
 #define _CC_FASTCALL WIBO_ANNOTATE("CC:fastcall")
+#ifdef __x86_64__
 #define _CC_THISCALL WIBO_ANNOTATE("CC:thiscall")
+#else
+// On i386 hosts the host side of a thiscall thunk is fastcall (this in ECX).
+#define _CC_THISCALL WIBO_ANNOTATE("CC:thiscall") __attribute__((fastcall))
+#endif
 
 // Instructs codegen to convert between calling conventions
 #ifdef __x86_64__

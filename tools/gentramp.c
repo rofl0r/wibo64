@@ -1302,15 +1302,19 @@ static Layout computeLayout(Ty **args, int nargs, CallConv cc, Arch arch, long s
         for (int i = argsStart; i < nargs; i++)
             pushStack(&b, args[i]);
     } else if (arch == ARCH_X86 && cc == CC_THISCALL) {
-        /* MSVC thiscall: this in ECX, every other argument on the stack. Used for guest copy constructors. */
+        /* MSVC thiscall: this in ECX, every other argument on the stack. Used for guest copy constructors.
+         * With skipArgs (a call_ helper's function-pointer parameter) the helper's own this is not part of
+         * the signature: the first real argument is the function pointer's stack slot, so real ECX=this
+         * is argument index 1 in layout terms (gprIndex tracks it). */
         static const char *const kThisReg[] = {"ecx"};
         b.gpr = kThisReg;
         b.ngpr = 1;
         for (int i = 0; i < nargs; i++) {
-            if (i == 0 && slotSize(args[i], arch) == 4 && b.gprIndex < b.ngpr)
+            if (b.gprIndex == skipArgs && b.gprIndex < b.ngpr && slotSize(args[i], arch) == 4)
                 pushReg(&b, args[i]);
             else
                 pushStack(&b, args[i]);
+            b.gprIndex++;
         }
     } else {
         for (int i = 0; i < nargs; i++) {
@@ -1402,8 +1406,23 @@ static long retSizeOrDie(const Sig *f) {
  * host's va_arg sees the MS argument list. The host only reads the slots the format consumes. */
 static const int kVarargSlots = 16;
 
+/* True when every source argument is on the stack (no guest register arguments to preserve). */
+static int hasStackSrcOnly(const Sig *f) {
+    for (int i = 0; i < f->nargs; i++) {
+        Layout l = computeLayout(f->args, f->nargs, f->sourceCc, ARCH_X86, 4, 0);
+        int reg = !l.places[i].onStack;
+        free(l.places);
+        if (reg)
+            return 0;
+    }
+    return 1;
+}
+
 static void emitThunk32(Buf *o, const Sig *f, int h2g) {
-    const char *callTarget = h2g ? "[eax+4]" : symRef(f->name);
+    /* Host call helpers pass the guest function pointer first: in ECX for fastcall/thiscall hosts,
+     * otherwise in the first stack slot. */
+    const char *callTarget =
+        h2g ? ((f->sourceCc == CC_FASTCALL || f->sourceCc == CC_THISCALL) ? "ecx" : "[eax+4]") : symRef(f->name);
     long align = h2g ? 0 : 16;
 
     if (f->variadic) {
@@ -1436,22 +1455,54 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
     Layout src = computeLayout(f->args, f->nargs, f->sourceCc, ARCH_X86, 4, h2g ? 1 : 0);
     Layout tgt = computeLayout(f->args, f->nargs, f->targetCc, ARCH_X86, 0, 0);
 
+    /* A register call target (fastcall host helpers) holds the guest function pointer in ECX.
+     * Spill it before the TEB load below clobbers ECX; argument loads are offset back by 4. */
+    int spillAtEntry = h2g && (f->sourceCc == CC_FASTCALL || f->sourceCc == CC_THISCALL);
+    if (spillAtEntry)
+        bline(o, "\tpush ecx");
+    /* Guest register arguments live in ECX/EDX, which the segment swaps below clobber. Save them on
+     * the guest stack first (before the switch) and reload them right after it. */
+    int saveGuestRegsAtEntry = !h2g && !hasStackSrcOnly(f);
+    if (saveGuestRegsAtEntry)
+        bline(o, "\tpush ecx\n\tpush edx");
     if (h2g)
         bline(o, "\tGET_TEB_HOST ecx");
     else
         bline(o, "\tmov ecx, fs:[TEB_SELF]");
 
-    bline(o, "\tmov ax, fs");
-    bline(o, "\tmov dx, word ptr [ecx+TEB_FS_SEL]");
-    bline(o, "\tmov word ptr [ecx+TEB_FS_SEL], ax");
-    bline(o, "\tmov fs, dx");
-    bline(o, "\tmov ax, gs");
-    bline(o, "\tmov dx, word ptr [ecx+TEB_GS_SEL]");
-    bline(o, "\tmov word ptr [ecx+TEB_GS_SEL], ax");
-    bline(o, "\tmov gs, dx");
+    /* The selector swaps use DX as scratch. For fastcall host helpers EDX holds an argument, so
+     * route the swaps in BX instead (saved and restored around the block). */
+    int swapInBx = h2g && (f->sourceCc == CC_FASTCALL || f->sourceCc == CC_THISCALL);
+    if (swapInBx)
+        bline(o, "\tpush ebx");
+    if (swapInBx) {
+        bline(o, "\tmov ax, fs");
+        bline(o, "\tmov bx, word ptr [ecx+TEB_FS_SEL]");
+        bline(o, "\tmov word ptr [ecx+TEB_FS_SEL], ax");
+        bline(o, "\tmov fs, bx");
+        bline(o, "\tmov ax, gs");
+        bline(o, "\tmov bx, word ptr [ecx+TEB_GS_SEL]");
+        bline(o, "\tmov word ptr [ecx+TEB_GS_SEL], ax");
+        bline(o, "\tmov gs, bx");
+        bline(o, "\tpop ebx");
+    } else {
+        bline(o, "\tmov ax, fs");
+        bline(o, "\tmov dx, word ptr [ecx+TEB_FS_SEL]");
+        bline(o, "\tmov word ptr [ecx+TEB_FS_SEL], ax");
+        bline(o, "\tmov fs, dx");
+        bline(o, "\tmov ax, gs");
+        bline(o, "\tmov dx, word ptr [ecx+TEB_GS_SEL]");
+        bline(o, "\tmov word ptr [ecx+TEB_GS_SEL], ax");
+        bline(o, "\tmov gs, dx");
+    }
 
-    if (f->nargs > 0 || h2g)
+    if (f->nargs > 0 || h2g) {
         bline(o, "\tmov eax, esp");
+        if (saveGuestRegsAtEntry)
+            bline(o, "\tlea eax, [eax+8]");
+        else if (spillAtEntry)
+            bline(o, "\tlea eax, [eax+4]");
+    }
 
     bline(o, "\tpush ebp");
     bline(o, "\tmov ebp, dword ptr [ecx+TEB_SP]");
@@ -1460,8 +1511,9 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tpush dword ptr [ecx+TEB_BOUNDARY]");
         bline(o, "\tmov dword ptr [ecx+TEB_BOUNDARY], ebp");
         /* A frame call keeps the guest sp in esi across the call (the guest preserves it), so the host's esi is saved
-         * here and popped on exit. */
-        if (f->frameCall)
+         * here and popped on exit. Fastcall host helpers (spillCallTarget) save it the same way: their exit
+         * pops below assume the slot. */
+        if (f->frameCall || (f->sourceCc == CC_FASTCALL || f->sourceCc == CC_THISCALL))
             bline(o, "\tpush esi");
     }
     bline(o, "\tmov dword ptr [ecx+TEB_SP], esp");
@@ -1477,8 +1529,16 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tpush edi");
         bline(o, "\tpush dword ptr [ecx+TEB_GUEST_FRAME]");
         bline(o, "\tmov dword ptr [ecx+TEB_GUEST_FRAME], esp");
+        if (saveGuestRegsAtEntry) {
+            /* Reload guest ECX/EDX saved at entry. The record pushes above write below the activation
+             * guest stack pointer; compiled guest frames are deeper than the 24-byte record, so the
+             * saved slots at [EAX-8]/[EAX-4] (EAX = thunk entry ESP) survive. ECX was the TEB pointer
+             * for the pushes and must not be reloaded before them. */
+            bline(o, "\tmov edx, [eax-8]\n\tmov ecx, [eax-4]");
+        }
     }
 
+    int spillCallTarget = h2g && (f->sourceCc == CC_FASTCALL || f->sourceCc == CC_THISCALL);
     if (tgt.stackSize > 0)
         bline(o, "\tsub esp, %ld", tgt.stackSize);
     if (align > 0)
@@ -1503,41 +1563,56 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
             bline(o, "\tpop edx\n\tpop ecx");
     }
 
+    /* Stack targets first: their copy uses ECX as scratch, which may itself be a register target
+     * (fastcall host functions on i386). Register targets load afterwards. */
+    for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < f->nargs; i++) {
         const Place *t = &tgt.places[i];
-        if (!t->onStack)
-            continue;
         const Place *s = &src.places[i];
-        if (!s->onStack)
-            fatal("source calling convention %s requires register argument %d of %s", ccName(f->sourceCc), i,
-                  f->name);
-        if (s->slot != t->slot)
-            fatal("argument %d of %s requires size conversion %d->%d", i, f->name, s->slot, t->slot);
-        for (int off = 0; off < t->slot; off += 4) {
-            bline(o, "\tmov ecx, [eax+%ld]", s->stackOff + off);
-            bline(o, "\tmov [esp+%ld], ecx", t->stackOff + off);
+        if ((pass == 0) == !t->onStack)
+            continue;
+        if (!t->onStack) {
+            /* Guest register argument (fastcall/thiscall ECX). */
+            if (s->reg) {
+                if (strcmp(t->reg, s->reg) != 0)
+                    bline(o, "\tmov %s, %s", t->reg, s->reg);
+            } else if (s->onStack) {
+                bline(o, "\tmov %s, [eax+%ld]", t->reg, s->stackOff);
+            } else {
+                fatal("guest register argument %d of %s has no host source", i, f->name);
+            }
+            continue;
+        }
+        if (s->onStack) {
+            if (s->slot != t->slot)
+                fatal("argument %d of %s requires size conversion %d->%d", i, f->name, s->slot, t->slot);
+            for (int off = 0; off < t->slot; off += 4) {
+                bline(o, "\tmov ecx, [eax+%ld]", s->stackOff + off);
+                bline(o, "\tmov [esp+%ld], ecx", t->stackOff + off);
+            }
+        } else if (s->reg) {
+            /* Host register argument into the guest stack slot. */
+            bline(o, "\tmov [esp+%ld], %s", t->stackOff, s->reg);
+        } else {
+            fatal("argument %d of %s is not a register or stack slot", i, f->name);
         }
     }
 
-    for (int i = 0; i < f->nargs; i++) {
-        const Place *t = &tgt.places[i];
-        if (t->onStack)
-            continue;
-        const Place *s = &src.places[i];
-        if (!s->onStack)
-            fatal("source calling convention %s requires register argument %d of %s", ccName(f->sourceCc), i,
-                  f->name);
-        bline(o, "\tmov %s, [eax+%ld]", t->reg, s->stackOff);
-    }
-
     if (f->frameCall) {
-        if (f->nargs != 1 || !src.places[0].onStack)
-            fatal("frame call %s must take one stack frame argument", f->name);
+        if (f->nargs < 1)
+            fatal("frame call %s must take at least one argument", f->name);
         bline(o, "\tmov esi, ebp");
-        bline(o, "\tmov ebp, dword ptr [eax+%ld]", src.places[0].stackOff);
+        if (src.places[0].reg)
+            bline(o, "\tmov ebp, %s", src.places[0].reg);
+        else if (src.places[0].onStack)
+            bline(o, "\tmov ebp, dword ptr [eax+%ld]", src.places[0].stackOff);
+        else
+            fatal("frame call %s first argument has no source", f->name);
     }
-    bline(o, "\tcall %s", callTarget);
-    if (f->frameCall)
+    if (spillCallTarget)
+        bline(o, "\tmov eax, dword ptr [eax-4]");
+    bline(o, "\tcall %s", spillCallTarget ? "eax" : callTarget);
+    if (f->frameCall || spillCallTarget)
         bline(o, "\tmov ebp, esi");
 
     /* The hook may clobber eax, edx and ecx. ecx is reloaded from the TEB below, so only the return value
@@ -1583,20 +1658,38 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tlea esp, [ebp-24]");
         bline(o, "\tpop dword ptr [ecx+TEB_GUEST_FRAME]");
     }
-    bline(o, "\tmov esp, ebp");
-    bline(o, "\tmov ebp, dword ptr [ecx+TEB_SP]");
-    bline(o, "\tmov dword ptr [ecx+TEB_SP], esp");
-    if (h2g) {
+    if (h2g && spillCallTarget) {
+        /* Fastcall host helpers: restore the host stack deterministically from TEB.SP instead of the
+         * generic pop sequence, whose slots shift with the spilled function pointer. EBP here holds
+         * the host EBP restored after the call; it becomes the outer TEB.SP value. */
+        bline(o, "\tmov esp, dword ptr [ecx+TEB_SP]");
+        bline(o, "\tmov dword ptr [ecx+TEB_SP], ebp");
+        bline(o, "\tpop esi");
+        bline(o, "\tpop dword ptr [ecx+TEB_BOUNDARY]");
+        bline(o, "\tpop ebp");
+        bline(o, "\tpop eax");
+    } else if (h2g) {
+        bline(o, "\tmov esp, ebp");
+        bline(o, "\tmov ebp, dword ptr [ecx+TEB_SP]");
+        bline(o, "\tmov dword ptr [ecx+TEB_SP], esp");
         bline(o, "\tmov esp, ebp");
         if (f->frameCall)
             bline(o, "\tpop esi");
         bline(o, "\tpop dword ptr [ecx+TEB_BOUNDARY]");
         bline(o, "\tpop ebp");
     } else {
+        bline(o, "\tmov esp, ebp");
+        bline(o, "\tmov ebp, dword ptr [ecx+TEB_SP]");
+        bline(o, "\tmov dword ptr [ecx+TEB_SP], esp");
         bline(o, "\tleave");
+        if (saveGuestRegsAtEntry)
+            /* Skip the two guest-register save slots pushed at entry; leave landed below them. */
+            bline(o, "\tadd esp, 8");
     }
 
-    if ((f->sourceCc == CC_STDCALL || f->sourceCc == CC_THISCALL) && src.stackSize > 0)
+    if (((f->sourceCc == CC_STDCALL || f->sourceCc == CC_THISCALL) && !h2g ||
+         (h2g && f->sourceCc == CC_FASTCALL)) &&
+        src.stackSize > 0)
         bline(o, "\tret %ld", src.stackSize);
     else
         bline(o, "\tret");
@@ -1646,7 +1739,13 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     char r[16];
 
     if (h2g) {
-        if (f->frameCall && (f->nargs != 1 || src.places[0].reg == NULL || strcmp(src.places[0].reg, "rsi") != 0))
+        /* Frame calls load guest EBP from the first argument. The 1-argument form whose argument is the
+         * SysV rsi slot (MSVCRT_FRAME_FN) is handled by the r12 park below; multi-argument forms
+         * (MSVCRT_THIS_FN) load EBP from their first argument in the generic path. */
+        int frameRsiForm =
+            f->frameCall && f->nargs == 1 && src.places[0].reg && !strcmp(src.places[0].reg, "rsi");
+        if (f->frameCall && f->nargs == 1 && !frameRsiForm &&
+            !(src.places[0].reg != NULL || src.places[0].onStack))
             fatal("frame call %s must take one frame argument in rsi", f->name);
         bline(o, ".code64");
         bline(o, "\tpush rbp");
@@ -1660,7 +1759,7 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tmov rbp, qword ptr [rbx+TEB_SP]");
         /* A frame call runs the guest with EBP set to the frame, so the guest sp is parked in r12 (preserved by the
          * guest) and restored after the call. */
-        if (f->frameCall) {
+        if (frameRsiForm) {
             bline(o, "\tpush r12");
             bline(o, "\tmov r12, rbp");
         }
@@ -1714,10 +1813,19 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
         }
         if (f->frameCall)
             bline(o, "\tmov ebp, esi");
+        if (f->frameCall && !frameRsiForm) {
+            if (src.places[0].reg) {
+                char fr[16];
+                x64Reg(fr, src.places[0].reg, src.places[0].slot == 8 ? 4 : src.places[0].slot);
+                bline(o, "\tmov ebp, %s", fr);
+            } else {
+                bline(o, "\tmov ebp, dword ptr [r10+%ld]", src.places[0].stackOff);
+            }
+        }
         bline(o, "\tcall %s", callTarget);
         bline(o, "\tmov ebx, fs:[TEB_SELF]");
         bline(o, "\tLJMP64 ebx");
-        if (f->frameCall)
+        if (frameRsiForm)
             bline(o, "\tmov rbp, r12");
         if (signExtended(f->ret))
             bline(o, "\tcdqe");
@@ -1728,7 +1836,7 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tmov rsp, qword ptr [rbx+TEB_SP]");
         bline(o, "\tmov qword ptr [rbx+TEB_SP], rbp");
         bline(o, "\tpop qword ptr [rbx+TEB_BOUNDARY]");
-        if (f->frameCall)
+        if (frameRsiForm)
             bline(o, "\tpop r12");
         bline(o, "\tpop rbx");
         bline(o, "\tpop rbp");
@@ -2126,6 +2234,9 @@ static void emitHeader(Buf *o, const Sig *funcs, size_t nf, const Sig *tds, size
         const Sig *td = &tds[i];
         if (td->variadic)
             continue;
+        /* The call helper's own convention must match the thunk's host layout (fastcall on i386). */
+        if (g_arch == ARCH_X86 && (td->sourceCc == CC_FASTCALL || td->sourceCc == CC_THISCALL))
+            bprintf(o, "__attribute__((fastcall)) ");
         writeTypeForHeader(o, td->ret, 0);
         bprintf(o, " call_%s(%s fn", td->name, td->name);
         for (int a = 0; a < td->nargs; a++) {

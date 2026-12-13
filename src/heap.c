@@ -19,11 +19,13 @@
 #include <unistd.h>
 
 #ifdef __linux__
-// Alpine hack: rename duplicate prctl_mm_map (sys/prctl.h also includes it)
-#define prctl_mm_map _prctl_mm_map
-#include <linux/prctl.h>
-#undef prctl_mm_map
 #include <sys/prctl.h>
+#ifndef PR_SET_VMA
+# define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+# define PR_SET_VMA_ANON_NAME 0
+#endif
 #endif
 
 // Pre-initialization logging macros

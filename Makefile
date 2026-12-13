@@ -120,7 +120,11 @@ else
 PLATFORM_SRCS := src/async_io_epoll.c src/processes_linux.c $(if $(filter 1,$(GUEST64)),src/setup_linux64.c,src/setup_linux.c)
 # GNU ld on ELF rejects --image-base; -Ttext-segment places the image at the same address.
 PLATFORM_LDFLAGS := -no-pie -Wl,-Ttext-segment=0x70000000
+# Probe -latomic: some toolchains (musl cross GCC) bundle the atomics in libgcc and ship no libatomic.
+# Link it only when CC can use it.
+ifeq ($(shell echo 'int main(void) { return 0; }' | $(CC) -x c - -o /dev/null -latomic >/dev/null 2>&1 && echo 1),1)
 PLATFORM_LIBS := -latomic
+endif
 endif
 
 ifeq ($(WIBO_ENABLE_LIBURING)-$(TARGET_OS),1-Linux)

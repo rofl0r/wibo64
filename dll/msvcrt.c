@@ -3953,12 +3953,12 @@ static const char *typeInfoRawNameImpl(const void *self) {
 	return (const char *)self + 2 * sizeof(GUEST_PTR);
 }
 
-const char *CDECL msvcrt_typeInfoRawName(void *self) {
+const char *_CC_THISCALL msvcrt_typeInfoRawName(void *self) {
 	HOST_CONTEXT_GUARD();
 	return typeInfoRawNameImpl(self);
 }
 
-const char *CDECL msvcrt_typeInfoName(void *self) {
+const char *_CC_THISCALL msvcrt_typeInfoName(void *self) {
 	HOST_CONTEXT_GUARD();
 	GUEST_PTR *selfWords = self;
 	char *cached = (char *)(uintptr_t)selfWords[1];
@@ -3985,17 +3985,17 @@ const char *CDECL msvcrt_typeInfoName(void *self) {
 	return copy;
 }
 
-int CDECL msvcrt_typeInfoEqual(void *self, const void *other) {
+int _CC_THISCALL msvcrt_typeInfoEqual(void *self, const void *other) {
 	HOST_CONTEXT_GUARD();
 	return (self == other || !strcmp(typeInfoRawNameImpl(self), typeInfoRawNameImpl(other))) ? 1 : 0;
 }
 
-int CDECL msvcrt_typeInfoNotEqual(void *self, const void *other) {
+int _CC_THISCALL msvcrt_typeInfoNotEqual(void *self, const void *other) {
 	HOST_CONTEXT_GUARD();
 	return msvcrt_typeInfoEqual(self, other) ? 0 : 1;
 }
 
-int CDECL msvcrt_typeInfoBefore(void *self, const void *other) {
+int _CC_THISCALL msvcrt_typeInfoBefore(void *self, const void *other) {
 	HOST_CONTEXT_GUARD();
 	return strcmp(typeInfoRawNameImpl(self), typeInfoRawNameImpl(other)) < 0 ? 1 : 0;
 }

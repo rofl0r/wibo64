@@ -41,6 +41,10 @@ typedef struct {
 } LinuxProcessManager;
 
 enum { kPidPollMs = 20 };
+// musl's idtype_t has no P_PIDFD enumerator; the kernel value is 3 (linux/wait.h on glibc).
+#ifndef P_PIDFD
+#define P_PIDFD 3
+#endif
 
 static DWORD decodeExitCode(const siginfo_t *si) {
 	switch (si->si_code) {

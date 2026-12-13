@@ -11,7 +11,7 @@ typedef void(_CC_CDECL *MSVCRT_FPE_HANDLER)(int, int);
 // SEH filter, handler and finally bodies: prologue-less code addressing locals as [ebp-N]; see docs/unwinding.md.
 typedef int(_CC_CDECL _CC_FRAME *MSVCRT_FRAME_FN)(unsigned int frame);
 // MSVC thiscall copy constructor: this in ECX, the source object on the stack, callee cleans the stack argument.
-typedef void(_CC_THISCALL *MSVCRT_THIS_FN)(unsigned int dst, const void *src);
+typedef void(_CC_THISCALL _CC_FRAME *MSVCRT_THIS_FN)(unsigned int dst, const void *src);
 
 // Msvcrt subset shared by wibo64 (PE32+ guests) and wibo32 (PE32 guests).
 // Export names are these identifiers with the "msvcrt_" prefix stripped. FILE*
