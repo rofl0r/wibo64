@@ -719,6 +719,15 @@ __asm__(".text\n"
 		".previous\n");
 void wiboResumeUnwind64(const uint64_t regs[15]) __attribute__((noreturn));
 
+bool kernel32_guestCallerContext64(WiboWin64Context *ctx) {
+	const GuestCallRecord *rec = currentThreadTeb->GuestCallFrame;
+	if (!rec || !ctx) {
+		return false;
+	}
+	guestCallContext(rec, ctx);
+	return true;
+}
+
 __attribute__((noreturn)) static void resumeAtContext64(const WiboWin64Context *ctx) {
 	// A resume from inside a fault handler jumps away without sigreturn, so the fault signals stay blocked.
 	// Unblock them, or the next guest fault is killed by the kernel instead of reaching the handler.
@@ -735,6 +744,10 @@ __attribute__((noreturn)) static void resumeAtContext64(const WiboWin64Context *
 	uint64_t regs[15] = {ctx->Rip, ctx->Rsp,  ctx->Rbp, ctx->Rbx, ctx->Rsi,  ctx->Rdi, ctx->R12, ctx->R13,
 						 ctx->R14, ctx->R15, ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->R8,  ctx->R9};
 	wiboResumeUnwind64(regs);
+}
+
+void kernel32_landAt64(const WiboWin64Context *ctx) {
+	resumeAtContext64(ctx);
 }
 
 // A continuable RaiseException from guest code returns normally when a handler continues without changing the
@@ -1264,10 +1277,31 @@ void kernel32_guestCallerRegs(uint32_t *ebx, uint32_t *esi, uint32_t *edi, uint3
 #endif
 }
 
-// Resumes guest code at an exact register state, discarding host frames to the innermost link.
+// The link whose guestSp a captured esp belongs to: the first link, innermost
+// first, whose guestSp range covers esp (guestSp <= esp < boundary), or the
+// innermost link when none does (longjmp from the setjmp depth itself).
+// Landing on that link discards every host frame entered after _setjmp3,
+// including frames entered through host callbacks such as qsort comparators.
+__attribute__((no_stack_protector)) static const GuestLink *linkForGuestEsp(const GuestLink *head, uint32_t esp) {
+	const GuestLink *link = head;
+	const GuestLink *fallback = head;
+	while (link) {
+		if (link->guestSp && (uintptr_t)esp >= link->guestSp) {
+			if (!link->boundary || esp < link->boundary) {
+				return link;
+			}
+			if (!fallback) fallback = link;
+		}
+		link = (const GuestLink *)link->prev;
+	}
+	return fallback ? fallback : head;
+}
+
+// Resumes guest code at an exact register state, discarding host frames to the
+// link that owns the landing esp.
 void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax) {
 	TEB *teb = currentThreadTeb;
-	const GuestLink *link = teb->GuestCallFrame;
+	const GuestLink *link = linkForGuestEsp(teb->GuestCallFrame, esp);
 	GuestLanding state;
 	memset(&state, 0, sizeof(state));
 	state.eip = eip;

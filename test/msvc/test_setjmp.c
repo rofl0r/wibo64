@@ -71,6 +71,50 @@ static int seh_longjmp_case(void) {
 	return v;
 }
 
+
+/* Cross-depth: setjmp in this frame, longjmp issued several guest calls
+   deeper, each through another import call (qsort comparator round-trips
+   through the host). The landing must discard every host frame entered
+   after _setjmp3, not just the innermost one. */
+static int cmp_ints(const void *a, const void *b) {
+	(void)a; (void)b;
+	return 0;
+}
+
+static void deep2_mid(void) {
+	int arr[4];
+	arr[0] = 1; arr[1] = 2; arr[2] = 3; arr[3] = 4;
+	qsort(arr, 4, sizeof(int), cmp_ints);
+}
+
+static int cmp_deep(const void *a, const void *b);
+static void deep2(void) {
+	/* Longjmp from inside guest code invoked as a host callback: the
+	   comparator runs under a host frame (qsort), so the landing link is
+	   neither the setjmp link nor the longjmp link. */
+	int arr[4];
+	arr[0] = 4; arr[1] = 3; arr[2] = 2; arr[3] = 1;
+	qsort(arr, 4, sizeof(int), cmp_deep);
+	deep2_mid();
+	longjmp(jb, 11);
+}
+
+static int cmp_deep(const void *a, const void *b) {
+	(void)a; (void)b;
+	longjmp(jb, 11);
+	return 0;
+}
+
+static int cross_depth_case(void) {
+	int v;
+	v = setjmp(jb);
+	if (v == 0) {
+		deep2();
+		return 99;
+	}
+	return v;
+}
+
 int main(void) {
 	int v = setjmp(jb);
 	if (v == 0) {
@@ -82,6 +126,10 @@ int main(void) {
 	}
 	if (deep_frame() != 7) {
 		return 2;
+	}
+	if (cross_depth_case() != 11) {
+		printf("cross-depth longjmp failed\n");
+		return 4;
 	}
 	if (seh_longjmp_case() != 7) {
 		printf("seh longjmp order=%d\n", g_order);
