@@ -679,6 +679,9 @@ static DWORD copyMessageFromModule(HMODULE module, DWORD messageId, uint16_t lan
 	ResourceIdentifier type = ResourceIdentifier_fromID(11);
 	ResourceIdentifier name = ResourceIdentifier_fromID(1);
 	Executable *exe = wibo_executableFromModule(module);
+	if (!exe && !module) {
+		exe = wibo_executableFromModule(NO_HANDLE);
+	}
 	if (!exe) {
 		ResourceIdentifier_free(&type);
 		ResourceIdentifier_free(&name);
@@ -777,6 +780,222 @@ static DWORD copyMessageFromModule(HMODULE module, DWORD messageId, uint16_t lan
 	return 0;
 }
 
+
+// Resolves the insert slot array from Arguments. ARGUMENT_ARRAY passes the
+// array directly. Variadic form passes a va_list variable holding a pointer
+// to the first slot.
+static const GUEST_PTR *resolveInsertSlots(void *arguments, bool isArray) {
+	if (!arguments) {
+		return NULL;
+	}
+	if (isArray) {
+		return (const GUEST_PTR *)arguments;
+	}
+	return *(const GUEST_PTR *const *)arguments;
+}
+
+// One insert argument. Array form reads guest slots by index. Variadic form
+// reads host va_list slots. Arguments points at the slot array in both cases
+// when the thunk marshals variadic arguments into host slots.
+typedef struct {
+	bool isArray;
+	va_list *hostArgs;
+	const GUEST_PTR *arrayArgs;
+	const GUEST_PTR *arrayBase;
+	size_t nextIndex;
+} InsertArgs;
+
+static uint64_t nextInsertArg(InsertArgs *args) {
+	if (args->isArray) {
+		return *args->arrayArgs++;
+	}
+	return va_arg(*args->hostArgs, uintptr_t);
+}
+
+static uint64_t insertArgByNumber(InsertArgs *args, unsigned number) {
+	if (args->isArray && args->arrayBase) {
+		return args->arrayBase[(number - 1) + args->nextIndex];
+	}
+	return nextInsertArg(args);
+}
+
+typedef struct {
+	uint16_t *data;
+	size_t len;
+	size_t cap;
+} WideOutBuf;
+
+static void wideOutAppend(WideOutBuf *o, const uint16_t *s, size_t n) {
+	if (o->len + n + 1 > o->cap) {
+		size_t cap = o->cap ? o->cap : 128;
+		while (cap < o->len + n + 1) {
+			cap *= 2;
+		}
+		o->data = xrealloc(o->data, cap * sizeof(uint16_t));
+		o->cap = cap;
+	}
+	memcpy(o->data + o->len, s, n * sizeof(uint16_t));
+	o->len += n;
+	o->data[o->len] = 0;
+}
+
+static void wideOutAppendAscii(WideOutBuf *o, const char *s) {
+	for (; *s; s++) {
+		uint16_t c = (uint16_t)(unsigned char)*s;
+		wideOutAppend(o, &c, 1);
+	}
+}
+
+// Expands %n, %n!type!, %s, %% and %0 in a wide template. Returns a malloc'd string.
+static uint16_t *expandInsertsWide(const uint16_t *tmpl, InsertArgs *args, bool ignoreInserts) {
+	WideOutBuf out = {0};
+	for (size_t i = 0; ; i++) {
+		uint16_t c = tmpl[i];
+		if (c == 0) {
+			break;
+		}
+		if (c != '%') {
+			wideOutAppend(&out, &c, 1);
+			continue;
+		}
+		uint16_t next = tmpl[i + 1];
+		if (next == 0) {
+			wideOutAppend(&out, &c, 1);
+			break;
+		}
+		if (next == '%') {
+			wideOutAppend(&out, &next, 1);
+			i++;
+			continue;
+		}
+		if (next == '0') {
+			break;
+		}
+		if (next == 's' || next == 'S') {
+			if (ignoreInserts) {
+				wideOutAppend(&out, tmpl + i, 2);
+			} else {
+				uint64_t value = nextInsertArg(args);
+				const uint16_t *text = (const uint16_t *)fromGuestPtr((GUEST_PTR)value);
+				if (text) {
+					wideOutAppend(&out, text, wstrlen(text));
+				}
+			}
+			i++;
+			continue;
+		}
+		if (next < '1' || next > '9') {
+			wideOutAppend(&out, &c, 1);
+			continue;
+		}
+		// Parse insert number and optional !type! specifier.
+		size_t j = i + 1;
+		unsigned number = 0;
+		while (tmpl[j] >= '0' && tmpl[j] <= '9') {
+			number = number * 10 + (tmpl[j] - '0');
+			j++;
+		}
+		char type = 0;
+		if (tmpl[j] == '!') {
+			j++;
+			if (tmpl[j] >= 'a' && tmpl[j] <= 'z') {
+				type = (char)tmpl[j++];
+			} else if (tmpl[j] >= 'A' && tmpl[j] <= 'Z') {
+				type = (char)(tmpl[j++] - 'A' + 'a');
+			}
+			if (tmpl[j] == '!') {
+				j++;
+			}
+		}
+		if (number == 0 || number > 99) {
+			wideOutAppend(&out, tmpl + i, j - i);
+			i = j - 1;
+			continue;
+		}
+		if (ignoreInserts) {
+			wideOutAppend(&out, tmpl + i, j - i);
+			i = j - 1;
+			continue;
+		}
+		uint64_t value = insertArgByNumber(args, number);
+		(void)number;
+		if (type == 's') {
+			const uint16_t *text = (const uint16_t *)fromGuestPtr((GUEST_PTR)value);
+			// A narrow string pointer is not distinguishable. Wine treats !s! as
+			// a wide string for FormatMessageW. PellesC passes wide strings there.
+			if (text) {
+				wideOutAppend(&out, text, wstrlen(text));
+			}
+		} else if (type == 'u' || type == 'd' || type == 'x' || type == 'X' || type == 'o') {
+			char numbuf[32];
+			if (type == 'd') {
+				snprintf(numbuf, sizeof(numbuf), "%lld", (long long)(int64_t)value);
+			} else if (type == 'u') {
+				snprintf(numbuf, sizeof(numbuf), "%llu", (unsigned long long)value);
+			} else if (type == 'x') {
+				snprintf(numbuf, sizeof(numbuf), "%llx", (unsigned long long)value);
+			} else if (type == 'X') {
+				snprintf(numbuf, sizeof(numbuf), "%llX", (unsigned long long)value);
+			} else {
+				snprintf(numbuf, sizeof(numbuf), "%llo", (unsigned long long)value);
+			}
+			wideOutAppendAscii(&out, numbuf);
+		} else if (type == 'c') {
+			uint16_t wc = (uint16_t)value;
+			wideOutAppend(&out, &wc, 1);
+		} else {
+			// No type: the argument is a string pointer.
+			const uint16_t *text = (const uint16_t *)fromGuestPtr((GUEST_PTR)value);
+			if (text) {
+				wideOutAppend(&out, text, wstrlen(text));
+			}
+		}
+		i = j - 1;
+	}
+	if (!out.data) {
+		out.data = xmalloc(sizeof(uint16_t));
+		out.data[0] = 0;
+	}
+	return out.data;
+}
+
+// Delivers an expanded wide message. Returns characters written, or 0 on error.
+static DWORD deliverWideMessage(uint16_t *wide, LPWSTR lpBuffer, DWORD nSize, bool allocateBuffer, bool wideIsGuestHeap) {
+	size_t length = wstrlen(wide);
+	if (allocateBuffer) {
+		if (!lpBuffer) {
+			if (wideIsGuestHeap) { wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide)); } else { free(wide); }
+			kernel32_setLastError(ERROR_INVALID_PARAMETER);
+			return 0;
+		}
+		uint16_t *copy = wibo_heap_guestMalloc((length + 1) * sizeof(uint16_t));
+		if (!copy) {
+			if (wideIsGuestHeap) { wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide)); } else { free(wide); }
+			kernel32_setLastError(ERROR_NOT_ENOUGH_MEMORY);
+			return 0;
+		}
+		memcpy(copy, wide, (length + 1) * sizeof(uint16_t));
+		*(GUEST_PTR *)lpBuffer = toGuestPtr(copy);
+		if (wideIsGuestHeap) { wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide)); } else { free(wide); }
+		return (DWORD)length;
+	}
+	if (!lpBuffer || nSize == 0) {
+		if (wideIsGuestHeap) { wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide)); } else { free(wide); }
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		return 0;
+	}
+	if ((size_t)nSize <= length) {
+		memcpy(lpBuffer, wide, (nSize - 1) * sizeof(uint16_t));
+		lpBuffer[nSize - 1] = 0;
+		if (wideIsGuestHeap) { wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide)); } else { free(wide); }
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		return 0;
+	}
+	memcpy(lpBuffer, wide, (length + 1) * sizeof(uint16_t));
+	if (wideIsGuestHeap) { wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide)); } else { free(wide); }
+	return (DWORD)length;
+}
+
 // FORMAT_MESSAGE_FROM_SYSTEM text for codes with a Windows message. Host strerror text differs, so map the
 // common codes. Unknown codes fall back to strerror text for the same numeric value.
 static const char *systemMessageText(DWORD messageId) {
@@ -846,9 +1065,17 @@ DWORD WINAPI FormatMessageA(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, 
 		if (written == 0) {
 			return 0;
 		}
+		if (!(dwFlags & kFormatMessageIgnoreInserts) && Arguments) {
+			const GUEST_PTR *slots = resolveInsertSlots(Arguments, (dwFlags & kFormatMessageArgumentArray) != 0);
+			InsertArgs insertArgs = {.isArray = true, .hostArgs = NULL, .arrayArgs = slots, .arrayBase = slots, .nextIndex = 0};
+			uint16_t *expanded = expandInsertsWide(wideCopy, &insertArgs, false);
+			wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wideCopy));
+			wideCopy = expanded;
+			written = (DWORD)wstrlen(wideCopy);
+		}
 		if (allocateBuffer) {
 			char *narrow = wideStringToString(wideCopy, (int)written);
-			free(wideCopy);
+			wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wideCopy));
 			if (!narrow) {
 				kernel32_setLastError(ERROR_NOT_ENOUGH_MEMORY);
 				return 0;
@@ -858,12 +1085,12 @@ DWORD WINAPI FormatMessageA(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, 
 		}
 		uint16_t *wide = wideCopy;
 		if (!lpBuffer || nSize == 0) {
-			free(wide);
+			wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide));
 			kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
 			return 0;
 		}
 		char *narrow = wideStringToString(wide, (int)written);
-		free(wide);
+		wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide));
 		if (!narrow) {
 			kernel32_setLastError(ERROR_NOT_ENOUGH_MEMORY);
 			return 0;
@@ -917,53 +1144,58 @@ DWORD WINAPI FormatMessageW(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, 
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("FormatMessageW(%u, %p, %u, %u, %p, %u, %p)\n", dwFlags, lpSource, dwMessageId, dwLanguageId, lpBuffer,
 			  nSize, Arguments);
-	(void)Arguments;
 	bool allocateBuffer = (dwFlags & kFormatMessageAllocateBuffer) != 0;
+	bool ignoreInserts = (dwFlags & kFormatMessageIgnoreInserts) != 0;
+	bool isArray = (dwFlags & kFormatMessageArgumentArray) != 0;
 	if (dwFlags & kFormatMessageFromHmodule) {
 		uint16_t language = (uint16_t)dwLanguageId;
-		if (allocateBuffer) {
-			if (!lpBuffer) {
-				kernel32_setLastError(ERROR_INVALID_PARAMETER);
-				return 0;
-			}
-			return copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, lpBuffer, 0, true);
+		uint16_t *wide = NULL;
+		DWORD written = copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, (LPWSTR)&wide, 0, true);
+		if (written == 0) {
+			return 0;
 		}
-		return copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, lpBuffer, nSize, false);
+		bool wideIsGuestHeap = true;
+		if (!ignoreInserts && Arguments) {
+			const GUEST_PTR *slots = resolveInsertSlots(Arguments, (dwFlags & kFormatMessageArgumentArray) != 0);
+			InsertArgs insertArgs = {.isArray = true, .hostArgs = NULL, .arrayArgs = slots, .arrayBase = slots, .nextIndex = 0};
+			(void)isArray;
+			uint16_t *expanded = expandInsertsWide(wide, &insertArgs, false);
+			wibo_heap_guestFree(fromGuestPtr((GUEST_PTR)(uintptr_t)wide));
+			wide = expanded;
+			wideIsGuestHeap = false;
+		}
+		return deliverWideMessage(wide, lpBuffer, nSize, allocateBuffer, wideIsGuestHeap);
 	}
 	if (allocateBuffer) {
 		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
 		return 0;
 	}
-	const char *message = NULL;
+	uint16_t *wideTemplate = NULL;
 	if (dwFlags & kFormatMessageFromSystem) {
-		message = systemMessageText(dwMessageId);
+		const char *message = systemMessageText(dwMessageId);
+		wideTemplate = stringToWideString(message, SIZE_MAX);
 	} else if (dwFlags & kFormatMessageFromString) {
-		message = (const char *)lpSource;
+		// lpSource is a wide string for FormatMessageW. Copy it directly.
+		const uint16_t *wideSource = (const uint16_t *)lpSource;
+		size_t wideLen = wstrlen(wideSource);
+		wideTemplate = xmalloc((wideLen + 1) * sizeof(uint16_t));
+		memcpy(wideTemplate, wideSource, (wideLen + 1) * sizeof(uint16_t));
 	}
-	if (!message) {
+	if (!wideTemplate) {
 		kernel32_setLastError(ERROR_CALL_NOT_IMPLEMENTED);
 		return 0;
 	}
-	size_t length = strlen(message);
-	if (!(dwFlags & kFormatMessageAllocateBuffer) && (!lpBuffer || nSize == 0)) {
-		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
-		return 0;
+	uint16_t *expanded;
+	if (ignoreInserts || !Arguments) {
+		InsertArgs none = {.isArray = true, .hostArgs = NULL, .arrayArgs = NULL, .arrayBase = NULL, .nextIndex = 0};
+		expanded = expandInsertsWide(wideTemplate, &none, true);
+	} else {
+		const GUEST_PTR *slots = resolveInsertSlots(Arguments, (dwFlags & kFormatMessageArgumentArray) != 0);
+			InsertArgs insertArgs = {.isArray = true, .hostArgs = NULL, .arrayArgs = slots, .arrayBase = slots, .nextIndex = 0};
+		expanded = expandInsertsWide(wideTemplate, &insertArgs, false);
 	}
-	if ((size_t)nSize <= length) {
-		if (nSize > 0 && lpBuffer) {
-			for (DWORD i = 0; i + 1 < nSize; i++) {
-				lpBuffer[i] = (uint16_t)(unsigned char)message[i];
-			}
-			lpBuffer[nSize - 1] = 0;
-		}
-		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
-		return 0;
-	}
-	for (size_t i = 0; i < length; i++) {
-		lpBuffer[i] = (uint16_t)(unsigned char)message[i];
-	}
-	lpBuffer[length] = 0;
-	return (DWORD)length;
+	free(wideTemplate);
+	return deliverWideMessage(expanded, lpBuffer, nSize, false, false);
 }
 
 PVOID WINAPI EncodePointer(PVOID Ptr) {
