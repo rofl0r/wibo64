@@ -519,10 +519,20 @@ static void contextToUcontext(const WiboWin64Context *ctx, ucontext_t *uc) {
 	g[REG_EFL] = (greg_t)ctx->EFlags;
 }
 
-// Establishers of the frames whose UHANDLER has already run in an unwind that is still in progress. A nested
-// search or unwind that runs inside that unwind's consolidate callback must not run their handlers again.
+// Establishers of the frames whose UHANDLER has already run in an unwind that is still in progress, plus the
+// frame whose UHANDLER is running right now (recorded before the call, so a collided unwind from inside it does
+// not re-enter it). A nested search or unwind that runs inside that unwind's consolidate callback must not run
+// their handlers again.
 static __thread uint64_t t_uhDone[1024];
 static __thread int t_uhDoneCount;
+
+// Unwind passes currently on the stack. A RtlUnwindEx entered while one is
+// active is a collided unwind: its handlers see EXCEPTION_COLLIDED_UNWIND.
+static __thread int t_unwindDepth;
+
+// Establisher whose UHANDLER is running right now. A collided unwind from
+// inside it must skip it; a non-nested walk never consults this.
+static __thread uint64_t t_uhRunning;
 
 static bool uhAlreadyRan(uint64_t establisher) {
 	for (int i = 0; i < t_uhDoneCount; i++) {
@@ -617,7 +627,13 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 			return GuestWalkFailed;
 		}
 		uint32_t wanted = w->unwinding ? UNW_FLAG_UHANDLER : UNW_FLAG_EHANDLER;
-		if ((info.handlerFlags & wanted) && info.languageHandler && !uhAlreadyRan(info.establisherFrame)) {
+		bool uhSkip = uhAlreadyRan(info.establisherFrame);
+		if (!uhSkip && w->unwinding && t_unwindDepth > 1 && info.establisherFrame == t_uhRunning) {
+			// Collided walk reaching the frame whose handler is running:
+			// skip it (it is already being unwound by the outer pass).
+			uhSkip = true;
+		}
+		if ((info.handlerFlags & wanted) && info.languageHandler && !uhSkip) {
 			WiboDispatcherContext dispatch;
 			memset(&dispatch, 0, sizeof(dispatch));
 			// Windows hands handlers the return address for caller frames; the lookup above uses rip-1.
@@ -635,7 +651,14 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 				w->record->ExceptionFlags = (w->record->ExceptionFlags & ~EXCEPTION_TARGET_UNWIND) |
 											(isTarget ? EXCEPTION_TARGET_UNWIND : 0);
 				dispatch.TargetIp = w->targetIp;
+				// Mark in-progress before the call: a collided unwind from
+				// inside this handler skips this frame instead of
+				// re-entering it. Recorded in uhDone only after a clean
+				// return, so the consolidate-rethrow trim semantics hold.
+				uint64_t savedRunning = t_uhRunning;
+				t_uhRunning = info.establisherFrame;
 				disposition = handler(w->record, info.establisherFrame, &frameContext, &dispatch);
+				t_uhRunning = savedRunning;
 				if (disposition != WiboExceptionContinueSearch) {
 					return GuestWalkFailed;
 				}
@@ -682,7 +705,15 @@ static GuestWalkResult guestUnwindFrom(GuestWalk *w, const WiboContext64 *start,
 	if (w->exitUnwind) {
 		w->record->ExceptionFlags |= EXCEPTION_EXIT_UNWIND;
 	}
-	return guestWalk(w, start, startIsCaller, nextRec);
+	if (t_unwindDepth > 0) {
+		// Nested inside an outer unwind pass (e.g. a finally funclet that
+		// calls RtlUnwind): this is a collided unwind.
+		w->record->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+	}
+	t_unwindDepth++;
+	GuestWalkResult result = guestWalk(w, start, startIsCaller, nextRec);
+	t_unwindDepth--;
+	return result;
 }
 
 // Origin of the dispatch whose handler is running. A handler that calls RtlUnwindEx directly (the MSVC SEH
@@ -758,6 +789,9 @@ __attribute__((noreturn)) static void resumeAtContext64(const WiboWin64Context *
 	sigprocmask(SIG_UNBLOCK, &faultSignals, NULL);
 	// The interrupted dispatch never returns through guestDispatch, so reset its depth here.
 	t_dispatchDepth = 0;
+	// Likewise for the unwind depth: a collided landing abandons the outer
+	// unwind pass, whose guestUnwindFrom never decrements.
+	t_unwindDepth = 0;
 	// This resume is the end of the unwind that a fault dispatch started. Its
 	// uhDone entries must not outlive it: the fault path returns through the
 	// signal frame, so the trim in the unwind entry points never runs. Without
@@ -1198,7 +1232,10 @@ __attribute__((no_stack_protector)) static bool findUnwindSite(TEB *teb, uintptr
 	return false;
 }
 
-static bool g_unwinding;
+// Unwind passes on the stack. Entering another from inside an unwind
+// handler is a collided unwind: the nested pass wins and lands directly,
+// abandoning the outer pass (its host frames are discarded by the landing).
+static int g_unwinding;
 
 // Runs each handler below target with EXCEPTION_UNWINDING set. The target's own handler is not called, as in Wine's
 // __regs_RtlUnwind. Any disposition other than ExceptionContinueSearch aborts the unwind.
@@ -1240,9 +1277,7 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 						void *hookArg, EXCEPTION_RECORD *record, uint64_t returnValue) {
 	TEB *teb = currentThreadTeb;
 	const bool exitUnwind = targetFrame == 0;
-	if (g_unwinding) {
-		unwindFailed("nested RtlUnwindEx from an unwind handler is not supported", targetFrame);
-	}
+	const bool collided = g_unwinding > 0;
 	const GuestLink *rec = teb->GuestCallFrame;
 	if (!rec || !guestStackRange(teb, rec->guestSp, kRaiseSlotEsp)) {
 		unwindFailed("RtlUnwindEx called outside of a guest call", targetFrame);
@@ -1269,6 +1304,9 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 	if (exitUnwind) {
 		unwinding.ExceptionFlags |= EXCEPTION_EXIT_UNWIND;
 	}
+	if (collided) {
+		unwinding.ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+	}
 
 	uintptr_t g0 = rec->guestSp;
 	CONTEXT ctx;
@@ -1284,11 +1322,16 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 		unwindFailed("no guest stack for the unwind record", targetFrame);
 	}
 
-	g_unwinding = true;
+	// The handler runs on the guest stack below the staged frame. A collided
+	// nested unwind stages below this one; the outer pass already popped its
+	// current registration, so the nested walk starts below it and cannot
+	// re-enter its handler. Both landings are noreturn, so the depth restore
+	// here is unreachable on the nested path.
+	g_unwinding++;
 	teb->CurrentStackPointer = staged;
 	bool unwound = runUnwindHandlers(teb, staged, (uintptr_t)targetFrame);
 	teb->CurrentStackPointer = rec->guestSp == 0 ? NULL : (void *)rec->guestSp;
-	g_unwinding = false;
+	g_unwinding--;
 	if (!unwound) {
 		unwindFailed("a handler did not continue the search", targetFrame);
 	}
