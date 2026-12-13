@@ -368,13 +368,14 @@ FIXTURE_NAMES := test_external_dll test_dll_attach_failure test_thread_notificat
 	test_sync_ex test_wait_on_address test_env_strings test_msvcrt_printf test_msvcrt_stdio \
 	test_unhandled_exception test_msvcrt_mem test_dbghelp test_msvcrt_errno_locale test_msvcrt_putenv test_msvcrt_getenv_s test_msvcrt_putenv_s test_msvcrt_strdup test_msvcrt_stricmp test_msvcrt_errno_shim test_msvcrt_strcase test_msvcrt_strtol test_msvcrt_memicmp test_msvcrt_itoa test_msvcrt_wcsdup test_msvcrt_getpid test_msvcrt_wgetenv_s test_msvcrt_wputenv_s test_msvcrt_wputenv test_msvcrt_wgetenv test_msvcrt_scanf test_msvcrt_fdio test_msvcrt_swprintf# 32-bit guest SEH fixture: runs under wibo32 (i686 and x86_64 host builds), not under wibo64.
 ifneq ($(GUEST64),1)
-FIXTURE_NAMES += test_seh test_unwind_seh32
+FIXTURE_NAMES += test_seh test_unwind_seh32 test_exit_unwind
 # The 32-bit unwind walks the guest ebp chain, so its frames must keep frame pointers.
 TEST_CFLAGS_test_unwind_seh32 := -fno-omit-frame-pointer
+TEST_CFLAGS_test_exit_unwind := -fno-omit-frame-pointer
 endif
 # x64 unwind tables are only registered by the wibo64 build.
 ifeq ($(GUEST64),1)
-FIXTURE_NAMES += test_unwind64 test_seh64 test_unwind_seh64 test_cxx_eh64 test_setjmp64
+FIXTURE_NAMES += test_unwind64 test_seh64 test_unwind_seh64 test_cxx_eh64 test_setjmp64 test_exit_unwind64
 # C++ fixture: built with the MinGW g++ driver and linked statically so libstdc++ and libgcc_eh are inside the exe.
 TEST_SRC_test_cxx_eh64 := test/test_cxx_eh64.cpp
 TEST_CC_test_cxx_eh64 := $(MINGW64_CXX)

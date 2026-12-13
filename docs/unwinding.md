@@ -89,7 +89,10 @@ with its context changes. Any other value that is not
 order. Every check runs before any handler, so a failed check leaves no
 handler half-run.
 
-1. A NULL target frame is fatal. Exit unwinds are not supported.
+1. A NULL target frame is an exit unwind: steps 3-4 are skipped (there is
+   no target to validate or locate), every registration unwinds to the end
+   of the chain, then the thread terminates (step 6 is replaced by
+   `kernel32_exitThreadInternal`).
 2. A nested `RtlUnwindEx` from inside an unwind handler is fatal (`g_unwinding`).
 3. `unwindChainValid`: the exception chain must reach the target. Each
    entry must lie on the guest stack and be above the one before it.
@@ -127,8 +130,8 @@ Landing paths:
   (`TEST_CFLAGS_test_unwind_seh32` in the Makefile).
 - EBX, ESI and EDI are restored approximately from the link record, and EFLAGS
   is not restored.
-- Nested unwinds, exit unwinds and non-`ContinueSearch` handler results are
-  fatal.
+- Nested unwinds and non-`ContinueSearch` handler results are fatal.
+  Exit unwinds are supported (see RtlUnwindEx step 1).
 - `longjmp` (`msvcrt_longjmp`) lands directly on the `_setjmp3` register
   state through `kernel32_landAt`. For `_setjmp3` buffers it first invokes
   the buffer's `UnwindFunc` (`__CxxLongjmpUnwind`), which unwinds the
@@ -351,8 +354,9 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
   through host code. Host locks in that span stay held.
 - `RtlUnwindEx` from host code uses the innermost guest call as its origin,
   so the walk may start from the wrong frame.
-- Exit unwinds (NULL target) are fatal. `EXCEPTION_COLLIDED_UNWIND` is not
-  handled.
+- Exit unwinds (NULL target) unwind every frame, then terminate the
+  thread with the return value as its exit code. `EXCEPTION_COLLIDED_UNWIND`
+  is not handled.
 - `XMM` and `MXCSR` are not restored on resume.
 - MSVC C++ rethrow through an inner `try` whose `catch` does not match
   (`testMismatchThroughInnerTry`) and nested rethrow
@@ -419,7 +423,7 @@ the kernel instead of reaching the fault handler.
 
 ## Not yet implemented
 
-- Exit unwinds and collided unwinds on either guest bitness.
+- Collided unwinds on either guest bitness.
 
 ## Verification
 

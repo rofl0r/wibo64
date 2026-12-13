@@ -142,8 +142,9 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   i386 (NYI in `ehdata.h`; defined only for x64/ARM). No CL 6/7 i386
   output checked at `/Od /O1 /O2 /Ox` ever sets the field. PE32+ guests
   use their own `__CxxFrameHandler3/4`, which reads the map natively.
-- Exit unwinds (`RtlUnwindEx` with a NULL target) and collided unwinds are not
-  supported on either guest bitness. A nested `RtlUnwindEx` from inside a
+- Collided unwinds are not supported on either guest bitness. Exit unwinds
+  (`RtlUnwindEx` with a NULL target) unwind every frame, then terminate the
+  thread. A nested `RtlUnwindEx` from inside a
   32-bit unwind handler is fatal. A 32-bit unwind handler that does not return
   `ExceptionContinueSearch` is fatal.
 - The 32-bit unwind walk depends on an EBP chain and fails for frames built
