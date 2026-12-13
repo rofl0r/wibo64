@@ -213,19 +213,40 @@ The VC6 x86 layout, as CL emits it:
   trylevel to the enclosing try, and lands in the catch funclet.
 - With no match, the throw raises `0xE06D7363` as a noncontinuable exception.
 - `??2`, `??3` and `??_7type_info@@6B@` are resolved as aliases of
-  `operator new`, `operator delete` and a zeroed `type_info` vftable. The
-  `??_7` alias is only a stand-in, so `typeid` and `dynamic_cast` do not work.
+  `operator new`, `operator delete` and a zeroed `type_info` vftable.
+- `typeid` and `dynamic_cast` work on PE32. `type_info::name` demangles the
+  TypeDescriptor name with the same subset demangler as `__unDName` (a
+  leading `.?A` is skipped) and caches it in `_m_data`; equality and ordering
+  compare the raw names. `__RTDynamicCast` walks the ClassHierarchyDescriptor
+  of the complete object (located through the vftable's COL and its offset)
+  and applies the BaseClassDescriptor PMD, including virtual bases through
+  the vbtable. A failed reference cast throws `bad_cast` with the MS
+  message text, catchable by name. The RTTI exception vftables hold guest
+  thunks for the scalar deleting destructor and `exception::what`.
+- Catch copies run the copy constructor named by the matched CatchableType
+  (`copyFunction`, called thiscall with the adjusted source), and pointer
+  catches adjust the pointee by the same PMD before copying. The copy is
+  snapshotted before the try-range destructors run and delivered after,
+  because those funclets reuse stack slots below EBP. A handler is a pointer
+  catch when its type name starts with `.P`; simple types such as double
+  also carry properties bit 0 and are copied by value.
+- `/O1` frames come from `__EH_prolog`, served as a guest-code stub in an
+  executable guest page (`ehPrologAddress` in `dll/msvcrt.c`). It returns
+  with `EBP` at the return slot, the saved caller EBP stored there, the
+  registration at `EBP-12`, and only `EAX` clobbered. The stub avoids
+  `lea ebp`/`lea esp`: in allocated pages under wibo those encodings
+  disturbed ESP in probes, while `add ebp,4` behaved. CL 6 `/O1` and `/O2`
+  drop the try block around a reference `dynamic_cast` (verified in the
+  `/FA` listing), so `test_rtti.cpp` is built at `/Od` only.
 
 Limits:
 
-- Catch variables are copied bitwise. Copy constructors are not called.
-- Base-class pointer adjustments (`PMD`) are ignored.
-- `__unDName` returns the mangled name verbatim, so `type_info::name` is
-  not demangled.
 - A C++ function whose FuncInfo has an IP-to-state map (`nIPMapEntries != 0`) is not supported.
   The first throw that reaches it aborts with a message instead of unwinding from the trylevel alone.
-  MS VC 6 `/O2` output in our tests (`CL /GX /O2`) never produced a map, and those programs unwind normally.
+  MS VC 6 `/O1` and `/O2` output in our tests (`CL /GX /O1`, `CL /GX /O2`) never produced a map, and those programs unwind normally.
 - SEH `__except` frames are skipped during the C++ search.
+- Ambiguous base casts (the same virtual base reached through several
+  paths) are not disambiguated; the first hierarchy entry wins, as in Wine.
 
 ### Signal-based filters (`_XcptFilter`, `__CppXcptFilter`, PE32)
 

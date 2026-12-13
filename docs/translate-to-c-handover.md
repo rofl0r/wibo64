@@ -213,3 +213,30 @@ MSVC 6 `Include` for `windows.h`, as before.
   returns. The clobber happens inside the worker's HeapDestroy
   cleanup (slot 0x7ffef1f4 changes between HeapDestroy and the next
   VirtualQuery). Still open.
+
+## Session update 3 (C++ exception handling, PE32)
+
+Done on `translate-to-c`:
+
+- Catch copies now honour the CatchableType PMD (plain and virtual-base
+  adjustment for reference, pointer and by-value catches) and run the
+  copy constructor for by-value catches. MSVC 6 `/Od`, `/O1` and `/O2`
+  builds of the EH fixture pass.
+- PE32 RTTI is implemented: `typeid` (name/raw_name/==/!=/before) and
+  `dynamic_cast` (pointer, reference with a catchable `bad_cast` throw)
+  through the guest RTTI tables. CL 6 drops the try block around a
+  reference cast at `/O1`/`/O2` (verified in its `/FA` listing), so the
+  RTTI fixture is built at `/Od` only; see `docs/unwinding.md`.
+- `__EH_prolog` is served as a guest-code stub; `test/msvc/run.sh`
+  builds `test_cxx_eh.cpp` again at `/O1`. `test_rtti.cpp` covers RTTI.
+  MSVC 6 and 7.1 suites pass; `make test` (196) and `make wibo64.test`
+  (99) pass. The native i386 build could not be checked here (no 32-bit
+  libc headers in the sandbox).
+- Known wibo quirk found while probing: `lea ebp`/`lea esp` in
+  VirtualAlloc'd pages disturbed ESP (works in normal image code).
+  The stub avoids LEA for EBP/ESP. Not root-caused.
+
+Still open from the handover: IP-to-state maps abort (CL 6 /O1 and /O2
+fixtures never produce one), exit and collided unwinds are fatal,
+64-bit `longjmp` aborts, and the dumpbin `%` prefix and rc.exe cleanup
+crash from session update 2.
