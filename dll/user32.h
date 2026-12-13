@@ -13,6 +13,8 @@ BOOL WINAPI IsCharLowerW(WCHAR ch);
 BOOL WINAPI IsCharAlphaNumericA(CHAR ch);
 BOOL WINAPI IsCharAlphaNumericW(WCHAR ch);
 LPSTR WINAPI CharNextA(LPCSTR lpsz);
+BOOL WINAPI CharToOemA(LPCSTR lpszSrc, LPSTR lpszDst);
+BOOL WINAPI OemToCharA(LPCSTR lpszSrc, LPSTR lpszDst);
 int WINAPI LoadStringA(HMODULE hInstance, UINT uID, LPSTR lpBuffer, int cchBufferMax);
 int WINAPI LoadStringW(HMODULE hInstance, UINT uID, LPWSTR lpBuffer, int cchBufferMax);
 int WINAPI MessageBoxA(HWND hwnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType);

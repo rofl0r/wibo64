@@ -10,6 +10,7 @@
 
 #include <ctype.h>
 #include <stdio.h>
+#include <string.h>
 #include <wctype.h>
 
 #define RT_STRING_ID 6
@@ -133,6 +134,31 @@ BOOL WINAPI IsCharAlphaNumericW(WCHAR ch) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("IsCharAlphaNumericW(%u)\n", ch);
 	return iswalnum((wint_t)ch) != 0;
+}
+
+BOOL WINAPI CharToOemA(LPCSTR lpszSrc, LPSTR lpszDst) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("CharToOemA(%p, %p)\n", lpszSrc, lpszDst);
+	if (!lpszSrc || !lpszDst) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	// ANSI and OEM code pages agree on ASCII, which is all our Latin1 model distinguishes here.
+	size_t length = strlen(lpszSrc);
+	memcpy(lpszDst, lpszSrc, length + 1);
+	return TRUE;
+}
+
+BOOL WINAPI OemToCharA(LPCSTR lpszSrc, LPSTR lpszDst) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("OemToCharA(%p, %p)\n", lpszSrc, lpszDst);
+	if (!lpszSrc || !lpszDst) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	size_t length = strlen(lpszSrc);
+	memcpy(lpszDst, lpszSrc, length + 1);
+	return TRUE;
 }
 
 LPSTR WINAPI CharNextA(LPCSTR lpsz) {

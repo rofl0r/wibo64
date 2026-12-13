@@ -103,6 +103,18 @@ static bool isInByteRanges(BYTE testChar, const uint8_t ranges[][2], size_t coun
 	return false;
 }
 
+UINT WINAPI GetOEMCP(void) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("GetOEMCP() -> %u\n", 437);
+	return 437;
+}
+
+void WINAPI SetFileApisToOEM(void) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SetFileApisToOEM()\n");
+	// File names stay in the narrow encoding this runtime already uses.
+}
+
 UINT WINAPI GetACP(void) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("GetACP() -> %u\n", 28591);

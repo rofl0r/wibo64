@@ -15,6 +15,8 @@ typedef CPINFO *LPCPINFO;
 typedef BOOL(_CC_STDCALL *LOCALE_ENUMPROCA)(LPSTR);
 
 UINT WINAPI GetACP(void);
+UINT WINAPI GetOEMCP(void);
+void WINAPI SetFileApisToOEM(void);
 LANGID WINAPI GetSystemDefaultLangID(void);
 LANGID WINAPI GetUserDefaultUILanguage(void);
 int WINAPI GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName);
