@@ -141,10 +141,12 @@ Landing paths:
   frames entered after `_setjmp3` (including callback frames) are discarded
   correctly. PE32+ guests use `_setjmp`/`_setjmpex`/`longjmp`: `_setjmp`
   captures through `kernel32_guestCallerContext64` and `longjmp` resumes
-  through `kernel32_landAt64`. There is no EH cleanup pass on PE32+
-  longjmp: Wine's `NTDLL_longjmp` only takes the RtlUnwind path when the
-  buffer's first field is nonzero, and plain `_setjmp` buffers do not run
-  `__finally` scopes there either (verified by fixture).
+  through `kernel32_landAt64`. Wine's `NTDLL_longjmp` takes the RtlUnwind
+  path only when the buffer's first field (the `_setjmpex` registration
+  argument, stored at offset 0) is nonzero; plain `_setjmp` buffers store
+  0 there and land directly without running `__finally` scopes (verified
+  by fixture). wibo mirrors that: a nonzero registration runs
+  `kernel32_longjmpUnwind64` first, then lands on the captured context.
 
 ### MSVC structured exceptions (`_except_handler3`, PE32)
 
