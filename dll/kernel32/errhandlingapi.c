@@ -36,6 +36,86 @@
 static LPTOP_LEVEL_EXCEPTION_FILTER g_topLevelExceptionFilter = NULL;
 static UINT g_processErrorMode = 0;
 
+// Vectored handlers, in call order. First != 0 inserts at the head, otherwise
+// at the tail. Entries are process-wide. The handle returned to the guest is
+// the entry itself; removal unlinks and frees it.
+typedef struct VectoredEntry {
+	struct VectoredEntry *next;
+	PVECTORED_EXCEPTION_HANDLER handler;
+} VectoredEntry;
+
+static VectoredEntry *g_vehList;
+static VectoredEntry *g_vchList;
+static pthread_mutex_t g_vehMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static PVOID addVectored(VectoredEntry **list, ULONG First, PVECTORED_EXCEPTION_HANDLER Handler) {
+	if (!Handler) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return NULL;
+	}
+	VectoredEntry *entry = calloc(1, sizeof(*entry));
+	if (!entry) {
+		kernel32_setLastError(ERROR_NOT_ENOUGH_MEMORY);
+		return NULL;
+	}
+	entry->handler = Handler;
+	pthread_mutex_lock(&g_vehMutex);
+	if (First) {
+		entry->next = *list;
+		*list = entry;
+	} else {
+		entry->next = NULL;
+		VectoredEntry **tail = list;
+		while (*tail) {
+			tail = &(*tail)->next;
+		}
+		*tail = entry;
+	}
+	pthread_mutex_unlock(&g_vehMutex);
+	return entry;
+}
+
+static void removeVectored(VectoredEntry **list, PVOID Handle) {
+	if (!Handle) {
+		return;
+	}
+	pthread_mutex_lock(&g_vehMutex);
+	VectoredEntry **link = list;
+	while (*link && *link != (VectoredEntry *)Handle) {
+		link = &(*link)->next;
+	}
+	VectoredEntry *dead = *link;
+	if (dead) {
+		*link = dead->next;
+	}
+	pthread_mutex_unlock(&g_vehMutex);
+	free(dead);
+}
+
+// Calls the list in order with the given pointers. Returns true when a
+// handler returned EXCEPTION_CONTINUE_EXECUTION. Handlers run from a
+// snapshot taken under the lock, so a handler may add or remove handlers.
+static bool runVectoredHandlers(VectoredEntry *list, PEXCEPTION_POINTERS pointers) {
+	PVECTORED_EXCEPTION_HANDLER handlers[64];
+	size_t count = 0;
+	pthread_mutex_lock(&g_vehMutex);
+	for (VectoredEntry *e = list; e && count < sizeof(handlers) / sizeof(handlers[0]); e = e->next) {
+		handlers[count++] = e->handler;
+	}
+	pthread_mutex_unlock(&g_vehMutex);
+	for (size_t i = 0; i < count; i++) {
+		LONG result = call_PVECTORED_EXCEPTION_HANDLER(handlers[i], pointers);
+		if (result == EXCEPTION_CONTINUE_EXECUTION) {
+			return true;
+		}
+		if (result != EXCEPTION_CONTINUE_SEARCH) {
+			// Undefined disposition: Windows treats it as continue-search.
+			continue;
+		}
+	}
+	return false;
+}
+
 DWORD kernel32_getLastError(void) { return currentThreadTeb->LastErrorValue; }
 
 void kernel32_setLastError(DWORD error) { currentThreadTeb->LastErrorValue = error; }
@@ -81,7 +161,7 @@ __attribute__((no_stack_protector)) static void faultReportAppendHex(FaultReport
 	}
 }
 
-// Unhandled exceptions skip the VEH and __try/__except chains (not implemented). The top-level filter runs,
+// Unhandled exceptions run the top-level filter, then exit
 // then the process exits with the low byte of the exception code, as Wine does on Linux.
 // A host fault has no resumable context here, so the process exits even if the filter returns
 // EXCEPTION_CONTINUE_EXECUTION. ContextRecord is passed as NULL.
@@ -190,7 +270,15 @@ __attribute__((no_stack_protector)) static bool dispatchGuestRegistrations(TEB *
 		return false;
 	}
 	teb->CurrentStackPointer = staged;
-	bool continued = walkGuestRegistrations(teb, staged, lowerBound);
+	// Vectored handlers run before the SEH walk, on the staged frame so the
+	// guest handler can read and edit the record and context. A continue
+	// resumes with the edited context (after the continue handlers), and
+	// the SEH walk is skipped.
+	bool continued = runVectoredHandlers(g_vehList, &staged->pointers) &&
+					 (!g_vchList || runVectoredHandlers(g_vchList, &staged->pointers));
+	if (!continued) {
+		continued = walkGuestRegistrations(teb, staged, lowerBound);
+	}
 	teb->CurrentStackPointer = savedSp;
 	if (continued) {
 		*ctx = staged->context;
@@ -849,6 +937,18 @@ static bool resumeRaisedException64(EXCEPTION_RECORD *record) {
 	WiboContext64 start;
 	wibo_contextToUnwind(&original, &start);
 	WiboWin64Context ctx = original;
+	// Vectored handlers run before the SEH search. A continue resumes the
+	// RaiseException call normally when the context is unchanged; a changed
+	// context cannot resume here (same limit as SEH continue below).
+	{
+		EXCEPTION_POINTERS pointers = {toGuestPtr(record), toGuestPtr(&ctx)};
+		if (runVectoredHandlers(g_vehList, &pointers) &&
+			(!g_vchList || runVectoredHandlers(g_vchList, &pointers)) &&
+			memcmp(&ctx, &original, sizeof(ctx)) == 0 &&
+			!(record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) {
+			return true;
+		}
+	}
 	GuestWalk walk;
 	memset(&walk, 0, sizeof(walk));
 	walk.record = record;
@@ -903,6 +1003,18 @@ static bool dispatchHostFault(void *uctx, EXCEPTION_RECORD *record) {
 		wibo_contextToUnwind(&exCtx, &start);
 		startIsCaller = true;
 		nextRec = rec->prev;
+	}
+	// Vectored handlers run before the SEH search. On continue, execution
+	// resumes with the (possibly edited) context, unless a continue handler
+	// sends the search onward. With no continue handlers, continue resumes.
+	{
+		EXCEPTION_POINTERS pointers = {toGuestPtr(record), toGuestPtr(&exCtx)};
+		if (runVectoredHandlers(g_vehList, &pointers) &&
+			(!g_vchList || runVectoredHandlers(g_vchList, &pointers))) {
+			contextToUcontext(&exCtx, uc);
+			dropAbandonedGuestCallRecords(exCtx.Rsp);
+			return true;
+		}
 	}
 	GuestWalk walk;
 	memset(&walk, 0, sizeof(walk));
@@ -1647,8 +1759,26 @@ PVOID WINAPI RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage) {
 
 PVOID WINAPI AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler) {
 	HOST_CONTEXT_GUARD();
-	DEBUG_LOG("STUB: AddVectoredExceptionHandler(%u, %p)\n", First, Handler);
-	return (PVOID)Handler;
+	DEBUG_LOG("AddVectoredExceptionHandler(%u, %p)\n", First, (void *)Handler);
+	return addVectored(&g_vehList, First, Handler);
+}
+
+void WINAPI RemoveVectoredExceptionHandler(PVOID Handle) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("RemoveVectoredExceptionHandler(%p)\n", Handle);
+	removeVectored(&g_vehList, Handle);
+}
+
+PVOID WINAPI AddVectoredContinueHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("AddVectoredContinueHandler(%u, %p)\n", First, (void *)Handler);
+	return addVectored(&g_vchList, First, Handler);
+}
+
+void WINAPI RemoveVectoredContinueHandler(PVOID Handle) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("RemoveVectoredContinueHandler(%p)\n", Handle);
+	removeVectored(&g_vchList, Handle);
 }
 
 LPTOP_LEVEL_EXCEPTION_FILTER WINAPI
