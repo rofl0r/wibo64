@@ -117,6 +117,22 @@ DWORD WINAPI GetConsoleTitleW(LPWSTR lpConsoleTitle, DWORD nSize) {
 	return 0;
 }
 
+BOOL WINAPI SetConsoleTitleA(LPCSTR lpConsoleTitle) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SetConsoleTitleA(%p)\n", lpConsoleTitle);
+	(void)lpConsoleTitle;
+	kernel32_setLastError(ERROR_INVALID_HANDLE);
+	return FALSE;
+}
+
+BOOL WINAPI SetConsoleTitleW(LPCWSTR lpConsoleTitle) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SetConsoleTitleW(%p)\n", lpConsoleTitle);
+	(void)lpConsoleTitle;
+	kernel32_setLastError(ERROR_INVALID_HANDLE);
+	return FALSE;
+}
+
 BOOL WINAPI PeekConsoleInputA(HANDLE hConsoleInput, INPUT_RECORD *lpBuffer, DWORD nLength,
 							  LPDWORD lpNumberOfEventsRead) {
 	HOST_CONTEXT_GUARD();
