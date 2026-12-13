@@ -740,6 +740,12 @@ __attribute__((noreturn)) static void resumeAtContext64(const WiboWin64Context *
 	sigprocmask(SIG_UNBLOCK, &faultSignals, NULL);
 	// The interrupted dispatch never returns through guestDispatch, so reset its depth here.
 	t_dispatchDepth = 0;
+	// This resume is the end of the unwind that a fault dispatch started. Its
+	// uhDone entries must not outlive it: the fault path returns through the
+	// signal frame, so the trim in the unwind entry points never runs. Without
+	// this, a later fault at the same establisher reuses the stale entries and
+	// skips its UHANDLERs.
+	t_uhDoneCount = 0;
 	dropAbandonedGuestCallRecords(ctx->Rsp);
 	uint64_t regs[15] = {ctx->Rip, ctx->Rsp,  ctx->Rbp, ctx->Rbx, ctx->Rsi,  ctx->Rdi, ctx->R12, ctx->R13,
 						 ctx->R14, ctx->R15, ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->R8,  ctx->R9};
@@ -850,12 +856,21 @@ static bool dispatchHostFault(void *uctx, EXCEPTION_RECORD *record) {
 	memset(&walk, 0, sizeof(walk));
 	walk.record = record;
 	walk.exCtx = &exCtx;
+	// This dispatch owns the thread's fault. Any uhDone entries left by an
+	// earlier dispatch that ended in a resume (which never returns here to
+	// trim them) belong to finished unwinds and must not skip this one's
+	// UHANDLERs. Entries added below live only for this dispatch: the
+	// consolidate-callback rethrow case needs them within the dispatch, and
+	// the resume paths clear them before landing.
+	t_uhDoneCount = 0;
 	switch (guestDispatch(&walk, &start, startIsCaller, nextRec)) {
 	case GuestWalkContinueExecution:
+		t_uhDoneCount = 0;
 		contextToUcontext(&exCtx, uc);
 		dropAbandonedGuestCallRecords(exCtx.Rsp);
 		return true;
 	case GuestWalkTargetReached:
+		t_uhDoneCount = 0;
 		contextToUcontext(&walk.landing, uc);
 		dropAbandonedGuestCallRecords(walk.landing.Rsp);
 		return true;
