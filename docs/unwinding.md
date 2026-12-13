@@ -265,9 +265,15 @@ The VC6 x86 layout, as CL emits it:
 
 Limits:
 
-- A C++ function whose FuncInfo has an IP-to-state map (`nIPMapEntries != 0`) is not supported.
-  The first throw that reaches it aborts with a message instead of unwinding from the trylevel alone.
-  MS VC 6 `/O1` and `/O2` output in our tests (`CL /GX /O1`, `CL /GX /O2`) never produced a map, and those programs unwind normally.
+- A C++ function whose FuncInfo has an IP-to-state map (`nIPMapEntries != 0`) aborts, defensively.
+  The map is reserved on i386: `ehdata.h` defines `IptoStateMapEntry`
+  only for x64/ARM, and its x65 size table counts the maps as a major
+  cost centre that FH4 then shrinks. No CL 6 or CL 7 i386 output checked
+  (`/Od /O1 /O2 /Ox`, multi-try and multi-guard shapes) sets the field.
+  On PE32+ the guest's own `__CxxFrameHandler3/4` reads the map, so
+  the abort never applies there. If an i386 shape ever sets it, the
+  trylevel alone cannot be trusted and the abort stays until pc-to-state
+  lookup exists.
 - SEH `__except` frames are skipped during the C++ search.
 - Ambiguous base casts (the same virtual base reached through several
   paths) are not disambiguated; the first hierarchy entry wins, as in Wine.

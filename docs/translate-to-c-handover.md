@@ -138,8 +138,10 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
 ### Exception handling and longjmp
 
 - PE32 C++ functions whose FuncInfo has an IP-to-state map
-  (`nIpMapEntries != 0`) abort. The fixtures checked so far do not produce a
-  map; other compiler outputs may.
+  (`nIpMapEntries != 0`) abort, defensively. The map is reserved on
+  i386 (NYI in `ehdata.h`; defined only for x64/ARM). No CL 6/7 i386
+  output checked at `/Od /O1 /O2 /Ox` ever sets the field. PE32+ guests
+  use their own `__CxxFrameHandler3/4`, which reads the map natively.
 - Exit unwinds (`RtlUnwindEx` with a NULL target) and collided unwinds are not
   supported on either guest bitness. A nested `RtlUnwindEx` from inside a
   32-bit unwind handler is fatal. A 32-bit unwind handler that does not return
@@ -297,9 +299,9 @@ Done on `translate-to-c`:
   The stub avoids LEA for EBP/ESP. Not root-caused there; see session
   update 4: the anomaly does not reproduce on current HEAD.
 
-Still open from the handover: IP-to-state maps abort (CL 6 /O1 and /O2
-fixtures never produce one), exit and collided unwinds are fatal, and
-64-bit `longjmp` aborts.
+Still open from the handover: the defensive IP-to-state abort (no i386
+shape produces a map; see the EH limits list), exit and collided
+unwinds are fatal, and 64-bit `longjmp` (now implemented; see above).
 
 ## Session update 4 (dumpbin '%', rc.exe, lea probes)
 

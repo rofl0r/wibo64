@@ -3319,11 +3319,16 @@ static const WiboCxxFuncInfo *cxxFuncInfo(uint32_t frame) {
 	if (fi->magic != kCxxMagic) {
 		return NULL;
 	}
-	// An IP-to-state map means the trylevel stores cannot be trusted alone. Unwinding without it would
-	// silently skip or repeat destructors, so refuse here, where both the search and the unwind start.
-	// CL6 /O1 and /O2 output for the fixtures checked here has no map; the abort stays for other shapes.
+	// The IP-to-state map is reserved (NYI) on i386: ehdata.h defines
+	// IptoStateMapEntry only for x64/ARM, and no CL 6/7 i386 output checked
+	// (/Od /O1 /O2 /Ox, several try/guard shapes) ever sets nIpMapEntries.
+	// On x64 the handler (who runs this code for PE32 guests only) is the
+	// guest's own __CxxFrameHandler3/4, which reads the map as state(pc).
+	// If a future shape does set the field, the trylevel alone cannot be
+	// trusted; refuse here, where both the search and the unwind start,
+	// rather than silently skip or repeat destructors.
 	if (fi->nIpMapEntries) {
-		fprintf(stderr, "wibo: C++ function with an IP-to-state map (/O2 output) is not supported\n");
+		fprintf(stderr, "wibo: C++ function with an IP-to-state map is not supported on i386\n");
 		abort();
 	}
 	return fi;
