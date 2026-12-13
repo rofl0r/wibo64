@@ -154,7 +154,8 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   `_setjmp3` buffers (via `__CxxLongjmpUnwind`); plain `_setjmp` buffers land
   directly. Landing selects the guest link covering the captured esp, so
   cross-depth longjmps work. PE32+ `_setjmp`/`longjmp` capture and land
-  through a full context with no EH cleanup pass.
+  through a full context; no EH cleanup runs there, matching Wine (plain
+  `_setjmp` longjmp does not run `__finally` scopes).
 - `AddVectoredExceptionHandler` is a stub, and the unhandled path skips VEH
   and `__try`/`__except` chains before running the top-level filter.
   `RtlCaptureContext` for 32-bit guests is unsupported and exits.
