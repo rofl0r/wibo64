@@ -376,7 +376,7 @@ TEST_CFLAGS_test_collide := -fno-omit-frame-pointer
 endif
 # x64 unwind tables are only registered by the wibo64 build.
 ifeq ($(GUEST64),1)
-FIXTURE_NAMES += test_unwind64 test_seh64 test_unwind_seh64 test_cxx_eh64 test_setjmp64 test_exit_unwind64 test_collide64 test_veh64
+FIXTURE_NAMES += test_unwind64 test_seh64 test_unwind_seh64 test_cxx_eh64 test_setjmp64 test_exit_unwind64 test_collide64 test_veh64 test_xmm64
 # C++ fixture: built with the MinGW g++ driver and linked statically so libstdc++ and libgcc_eh are inside the exe.
 TEST_SRC_test_cxx_eh64 := test/test_cxx_eh64.cpp
 TEST_CC_test_cxx_eh64 := $(MINGW64_CXX)

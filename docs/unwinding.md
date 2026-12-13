@@ -360,7 +360,11 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
   thread with the return value as its exit code. Collided unwinds are
   supported: a nested `RtlUnwindEx` from an unwind handler wins and lands
   directly, with `EXCEPTION_COLLIDED_UNWIND` on its record.
-- `XMM` and `MXCSR` are not restored on resume.
+- `XMM` registers and `MXCSR` are captured from the fault signal frame and
+  restored on resume and on unwind landings. Contexts built from call
+  records capture them best-effort at dispatch time; host code between the
+  guest call and the capture may have clobbered volatile registers. See
+  `test/test_xmm64.c`.
 - MSVC C++ rethrow through an inner `try` whose `catch` does not match
   (`testMismatchThroughInnerTry`) and nested rethrow
   (`testNestedRethrow`) pass under wibo64 with MSVC 14.29 `/MT`
