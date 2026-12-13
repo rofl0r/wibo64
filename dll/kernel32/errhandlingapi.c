@@ -766,6 +766,18 @@ static bool resumeRaisedException64(EXCEPTION_RECORD *record) {
 	}
 }
 
+// Runs the top-level filter for a Win64 fault that no frame handled. The filter gets the fault context.
+// EXCEPTION_CONTINUE_EXECUTION resumes there. Any other result exits with the exception code low byte.
+__attribute__((no_stack_protector)) static _Noreturn void runTopLevelFilter64(EXCEPTION_RECORD *record,
+																			 WiboWin64Context *exCtx) {
+	if (g_topLevelExceptionFilter) {
+		EXCEPTION_POINTERS pointers = {toGuestPtr(record), toGuestPtr(exCtx)};
+		LONG result = call_LPTOP_LEVEL_EXCEPTION_FILTER(g_topLevelExceptionFilter, &pointers);
+		(void)result;
+	}
+	_exit((int)record->ExceptionCode);
+}
+
 // A fault in guest code dispatches from the faulting context. A fault inside host code (for example a host API given
 // a bad guest pointer) is attributed to the innermost guest call, and ContinueExecution resumes at that call's return.
 // An unwind landing is applied to the ucontext, so the kernel resumes there after the handler returns. The unwind
@@ -802,8 +814,12 @@ static bool dispatchHostFault(void *uctx, EXCEPTION_RECORD *record) {
 		dropAbandonedGuestCallRecords(walk.landing.Rsp);
 		return true;
 	default:
-		return false;
+		break;
 	}
+	if (g_topLevelExceptionFilter) {
+		runTopLevelFilter64(record, &exCtx);
+	}
+	return false;
 }
 
 // RtlUnwindEx's unwind starts at the guest frame that called it, and the target is a frame established below the
