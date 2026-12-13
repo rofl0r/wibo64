@@ -36,6 +36,10 @@ int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWCH lpWideCharSt
 		return cchWideChar;
 	}
 	if (cbMultiByte < cchWideChar) {
+		// Windows copies what fits before failing. Callers rely on the partial text.
+		for (int i = 0; i < cbMultiByte; i++) {
+			lpMultiByteStr[i] = (char)(lpWideCharStr[i] & 0xFF);
+		}
 		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
 		return 0;
 	}
@@ -71,6 +75,9 @@ int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteSt
 		return cbMultiByte;
 	}
 	if (cchWideChar < cbMultiByte) {
+		for (int i = 0; i < cchWideChar; i++) {
+			lpWideCharStr[i] = (uint16_t)(lpMultiByteStr[i] & 0xFF);
+		}
 		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
 		return 0;
 	}
