@@ -775,6 +775,9 @@ __attribute__((no_stack_protector)) static _Noreturn void runTopLevelFilter64(EX
 		LONG result = call_LPTOP_LEVEL_EXCEPTION_FILTER(g_topLevelExceptionFilter, &pointers);
 		(void)result;
 	}
+	// The filter may have buffered stdout output. _exit skips the flush.
+	fflush(stdout);
+	fflush(stderr);
 	_exit((int)record->ExceptionCode);
 }
 
