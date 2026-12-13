@@ -55,7 +55,7 @@ fail=0
 for c in test_*.c test_*.cpp; do
 	name=${c%.*}
 	case $c in
-	*.cpp) tool CL.EXE /nologo /GX /c "$c" ;;
+	*.cpp) tool CL.EXE /nologo /GX /GR /c "$c" ;;
 	*) tool CL.EXE /nologo /c "$c" ;;
 	esac
 	tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:$name.exe" \
@@ -68,5 +68,17 @@ for c in test_*.c test_*.cpp; do
 		fail=1
 	fi
 done
+
+# The C++ EH fixture again at /O1: frames come from __EH_prolog instead of inline prologues.
+tool CL.EXE /nologo /GX /GR /O1 /c test_cxx_eh.cpp
+tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:test_cxx_eh_o1.exe" \
+	test_cxx_eh.obj entry.obj except_list.obj msvcrt.lib kernel32.lib
+if "$wibo" "./test_cxx_eh_o1.exe"; then
+	echo "[  OK  ] msvc.test_cxx_eh_o1"
+else
+	rc=$?
+	echo "[ FAIL ] msvc.test_cxx_eh_o1 (exit $rc)"
+	fail=1
+fi
 
 exit "$fail"
