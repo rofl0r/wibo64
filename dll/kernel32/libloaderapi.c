@@ -189,7 +189,7 @@ DWORD WINAPI GetModuleFileNameW(HMODULE hModule, LPWSTR lpFilename, DWORD nSize)
 
 HRSRC WINAPI FindResourceA(HMODULE hModule, LPCSTR lpName, LPCSTR lpType) {
 	HOST_CONTEXT_GUARD();
-	DEBUG_LOG("FindResourceA(%p, %s, %s)\n", hModule, lpName, lpType);
+	DEBUG_LOG("FindResourceA(%p, %p, %p)\n", hModule, lpName, lpType);
 	ResourceIdentifier type = wibo_resourceIdentifierFromAnsi(lpType);
 	ResourceIdentifier name = wibo_resourceIdentifierFromAnsi(lpName);
 	HRSRC result = findResourceInternal(hModule, &type, &name, NULL);
