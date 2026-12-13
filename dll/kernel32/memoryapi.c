@@ -287,6 +287,8 @@ HANDLE WINAPI CreateFileMappingA(HANDLE hFile, LPSECURITY_ATTRIBUTES lpFileMappi
 	FileObject *file = NULL;
 	MappingObject *mapping = NULL;
 	uint64_t size = ((uint64_t)dwMaximumSizeHigh << 32) | dwMaximumSizeLow;
+	// SEC_* allocation bits ride above the PAGE_* value. Only the page protection selects the mapping kind here.
+	flProtect &= 0xFF;
 	if (flProtect != PAGE_READONLY && flProtect != PAGE_READWRITE && flProtect != PAGE_WRITECOPY) {
 		DEBUG_LOG("CreateFileMappingA: unsupported protection 0x%x\n", flProtect);
 		kernel32_setLastError(ERROR_INVALID_PARAMETER);
