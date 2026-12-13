@@ -62,6 +62,8 @@ char *CDECL msvcrt__i64toa(long long value, LPSTR buffer, int radix);
 int CDECL msvcrt_system(LPCSTR command);
 LPSTR CDECL msvcrt_strerror(int errnum);
 LPSTR CDECL msvcrt__strerror(int errnum);
+PWSTR CDECL msvcrt__wcserror(int errnum);
+PWSTR CDECL msvcrt___wcserror(int errnum);
 void CDECL msvcrt__splitpath(const char *path, char *drive, char *dir, char *fname, char *ext);
 void CDECL msvcrt__makepath(char *path, const char *drive, const char *dir, const char *fname, const char *ext);
 int CDECL msvcrt__read(int fd, void *buf, unsigned int count);

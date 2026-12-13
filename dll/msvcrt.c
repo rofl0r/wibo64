@@ -1079,6 +1079,51 @@ LPSTR CDECL msvcrt__strerror(int errnum) {
 	return msvcrt_strerror(errnum);
 }
 
+// MS wchar_t is 16-bit. Convert the narrow strerror text into a guest
+// wide string in a thread-local guest slot, as the narrow path does.
+PWSTR CDECL msvcrt__wcserror(int errnum) {
+	HOST_CONTEXT_GUARD();
+#ifdef WIBO_GUEST64
+	static __thread PWSTR t_text;
+#else
+	static __thread PWSTR t_text;
+#endif
+	const char *narrow = strerror(errnum);
+	size_t len = strlen(narrow) + 1;
+	PWSTR out = t_text;
+	if (!out) {
+		out = guestAlloc(len * sizeof(uint16_t));
+	} else {
+		// Reuse the slot; guestAlloc growth is unnecessary for short texts
+		// but keep it simple and correct by reallocating when too small.
+		// Track capacity in a thread-local alongside.
+		static __thread size_t t_cap;
+		if (len * sizeof(uint16_t) > t_cap) {
+			// Leak the old slot; error strings are short and calls rare.
+			out = guestAlloc(len * sizeof(uint16_t));
+			t_cap = len * sizeof(uint16_t);
+		}
+	}
+	if (!out) {
+		return NULL;
+	}
+	for (size_t i = 0; i < len; i++) {
+		out[i] = (uint16_t)(unsigned char)narrow[i];
+	}
+	t_text = out;
+#ifdef WIBO_GUEST64
+	// Guest and host addresses match; t_text already holds the guest ptr
+	// value in the low bits. Return the host pointer directly.
+	return out;
+#else
+	return out;
+#endif
+}
+
+PWSTR CDECL msvcrt___wcserror(int errnum) {
+	return msvcrt__wcserror(errnum);
+}
+
 int CDECL msvcrt_tolower(int ch) {
 	HOST_CONTEXT_GUARD();
 	return tolower(ch);
