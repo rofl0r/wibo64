@@ -327,7 +327,9 @@ void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_
 // Runs the unwind pass over the registrations between the chain head and targetFrame, for a handler that resumes in
 // place with ContinueExecution. record must be the staged record that the search dispatcher passed to the handler.
 void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame);
-// Innermost guest caller's registers for setjmp capture. esp predates this call's argument pushes.
+// Innermost guest caller's registers for setjmp capture. The captured esp is the
+// stack pointer just after the call returns: the return address consumed, this
+// call's arguments still on the stack for the caller to clean.
 void kernel32_guestCallerRegs(uint32_t *ebx, uint32_t *esi, uint32_t *edi, uint32_t *ebp, uint32_t *eip,
 							  uint32_t *esp, uint32_t argBytes);
 // Resumes guest code at an exact register state for longjmp.
