@@ -347,6 +347,10 @@ void kernel32_longjmpUnwind(uint32_t targetRegistration);
 bool kernel32_guestCallerContext64(WiboWin64Context *ctx);
 // Resumes guest code at ctx (longjmp landing), discarding host frames.
 void kernel32_landAt64(const WiboWin64Context *ctx);
+// Runs UHANDLER cleanups for frames above targetFrame (the setjmp frame's
+// establisher) from the innermost guest caller, without landing. Returns
+// false when the target is not reached; the caller then lands directly.
+bool kernel32_longjmpUnwind64(uint64_t targetFrame);
 #endif
 
 _Noreturn static inline void kernel32_exitInternal(DWORD exitCode) {

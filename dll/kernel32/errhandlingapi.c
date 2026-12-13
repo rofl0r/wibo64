@@ -750,6 +750,32 @@ void kernel32_landAt64(const WiboWin64Context *ctx) {
 	resumeAtContext64(ctx);
 }
 
+// Unwind handlers for every frame above the setjmp target, innermost first.
+// Unlike kernel32_unwindTo this never lands: the caller (msvcrt longjmp)
+// resumes at the captured setjmp context afterwards. The target frame's own
+// handler sees EXCEPTION_TARGET_UNWIND and must not run its cleanups.
+bool kernel32_longjmpUnwind64(uint64_t targetFrame) {
+	const GuestCallRecord *rec = currentThreadTeb->GuestCallFrame;
+	if (!rec || !targetFrame) {
+		return false;
+	}
+	WiboWin64Context original;
+	guestCallContext(rec, &original);
+	WiboContext64 start;
+	wibo_contextToUnwind(&original, &start);
+	EXCEPTION_RECORD record;
+	memset(&record, 0, sizeof(record));
+	record.ExceptionCode = STATUS_UNWIND;
+	GuestWalk walk;
+	memset(&walk, 0, sizeof(walk));
+	walk.record = &record;
+	walk.targetFrame = targetFrame;
+	const int uhDepth = t_uhDoneCount;
+	GuestWalkResult result = guestUnwindFrom(&walk, &start, true, rec->prev);
+	t_uhDoneCount = uhDepth;
+	return result == GuestWalkTargetReached;
+}
+
 // A continuable RaiseException from guest code returns normally when a handler continues without changing the
 // context. Changing it would need the RaiseException host frame discarded, so such a handler reports the exception
 // as unhandled, as the i386 path does. An unwind to a __except scope is resumed directly, which discards the
