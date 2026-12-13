@@ -163,8 +163,8 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   (`test/msvc64/test_setjmp_eh64.c`, needs `<setjmpex.h>`; see
   `docs/msvc64-toolchain.md`).
 - Vectored exception and continue handlers are implemented and run before
-  the SEH search. `RtlCaptureContext` for 32-bit guests is unsupported and
-  exits.
+  the SEH search. `RtlCaptureContext` captures control and integer
+  registers on both widths; volatile registers are zero.
 
 ### Loader, files, processes, and system APIs
 
