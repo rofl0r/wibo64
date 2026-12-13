@@ -1799,9 +1799,19 @@ void WINAPI RtlCaptureContext(PCONTEXT ContextRecord) {
 	}
 	guestCallContext(rec, (WiboWin64Context *)(uintptr_t)ContextRecord);
 #else
-	(void)ContextRecord;
-	fprintf(stderr, "wibo: RtlCaptureContext is not supported on 32-bit guests\n");
-	_exit(1);
+	// Same capture as _setjmp3: the innermost thunk link slots hold the
+	// caller registers. Volatile registers (eax/ecx/edx) and segment slots
+	// stay zero, matching the Win64 capture. Flags report the full set the
+	// structure carries, as Wine does.
+	CONTEXT *ctx = (CONTEXT *)(uintptr_t)ContextRecord;
+	if (!ctx || !currentThreadTeb->GuestCallFrame) {
+		fprintf(stderr, "wibo: RtlCaptureContext called outside of a guest call\n");
+		_exit(1);
+	}
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->ContextFlags = CONTEXT_FULL;
+	kernel32_guestCallerRegs(&ctx->Ebx, &ctx->Esi, &ctx->Edi, &ctx->Ebp, &ctx->Eip, &ctx->Esp, 0);
+	ctx->EFlags = 0x202;
 #endif
 }
 
