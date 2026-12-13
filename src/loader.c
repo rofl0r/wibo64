@@ -899,10 +899,28 @@ bool Executable_resolveImports(Executable *self) {
 				// Import by name
 				PEHintNameTableEntry *hintName = Executable_fromRVA(self, (uint32_t)lookup);
 				DEBUG_LOG("  Name: %s (IAT=%p)\n", hintName->name, addressCursor);
+				// MS LINK import libraries carry the stdcall suffix, while real DLL exports may keep it.
+				// Builtin shims export undecorated names and answer misses with a stub, so try the
+				// undecorated form first there. External DLLs keep their decorated exports, so try
+				// the recorded name first and the undecorated form only on a miss.
 				char *undecorated = stripStdcallSuffix(hintName->name);
-				const char *importName = undecorated ? undecorated : hintName->name;
-				void *func = module ? wibo_resolveFuncByName(module, importName)
-									: wibo_resolveMissingImportByName(dllName, importName);
+				const char *firstName = hintName->name;
+				const char *secondName = NULL;
+				if (undecorated) {
+					if (module && module->moduleStub) {
+						firstName = undecorated;
+						secondName = hintName->name;
+					} else {
+						secondName = undecorated;
+					}
+				}
+				void *func = module ? wibo_resolveFuncByName(module, firstName) : NULL;
+				if (!func && secondName) {
+					func = module ? wibo_resolveFuncByName(module, secondName) : NULL;
+				}
+				if (!func && !module) {
+					func = wibo_resolveMissingImportByName(dllName, hintName->name);
+				}
 				free(undecorated);
 				DEBUG_LOG("    -> %p\n", func);
 				writeThunk(addressCursor, self->is64Bit, (uint64_t)(uintptr_t)func);
