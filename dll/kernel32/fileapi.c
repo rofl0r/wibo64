@@ -1663,6 +1663,98 @@ BOOL WINAPI MoveFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileName, DWORD
 	return result;
 }
 
+BOOL WINAPI CopyFileA(LPCSTR lpExistingFileName, LPCSTR lpNewFileName, BOOL bFailIfExists) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("CopyFileA(%s, %s, %d)\n", lpExistingFileName ? lpExistingFileName : "(null)",
+			  lpNewFileName ? lpNewFileName : "(null)", (int)bFailIfExists);
+	if (!lpExistingFileName || !lpNewFileName) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	char *srcPath = files_pathFromWindows(lpExistingFileName);
+	char *dstPath = files_pathFromWindows(lpNewFileName);
+	int srcFd = open(srcPath, O_RDONLY);
+	if (srcFd < 0) {
+		kernel32_setLastErrorFromErrno();
+		free(srcPath);
+		free(dstPath);
+		return FALSE;
+	}
+	struct stat srcStat;
+	if (fstat(srcFd, &srcStat) != 0 || S_ISDIR(srcStat.st_mode)) {
+		if (fstat(srcFd, &srcStat) == 0 && S_ISDIR(srcStat.st_mode)) {
+			kernel32_setLastError(ERROR_DIRECTORY);
+		} else {
+			kernel32_setLastError(ERROR_FILE_NOT_FOUND);
+		}
+		close(srcFd);
+		free(srcPath);
+		free(dstPath);
+		return FALSE;
+	}
+	int dstFlags = O_WRONLY | O_CREAT | (bFailIfExists ? O_EXCL : O_TRUNC);
+	int dstFd = open(dstPath, dstFlags, 0666);
+	if (dstFd < 0) {
+		if (bFailIfExists && errno == EEXIST) {
+			kernel32_setLastError(ERROR_FILE_EXISTS);
+		} else {
+			kernel32_setLastErrorFromErrno();
+		}
+		close(srcFd);
+		free(srcPath);
+		free(dstPath);
+		return FALSE;
+	}
+	char buffer[8192];
+	ssize_t n;
+	BOOL ok = TRUE;
+	while ((n = read(srcFd, buffer, sizeof(buffer))) > 0) {
+		ssize_t off = 0;
+		while (off < n) {
+			ssize_t written = write(dstFd, buffer + off, (size_t)(n - off));
+			if (written <= 0) {
+				ok = FALSE;
+				break;
+			}
+			off += written;
+		}
+		if (!ok) {
+			break;
+		}
+	}
+	if (n < 0) {
+		ok = FALSE;
+	}
+	if (!ok) {
+		kernel32_setLastErrorFromErrno();
+		close(dstFd);
+		unlink(dstPath);
+	} else if (fchmod(dstFd, srcStat.st_mode & 0777) != 0) {
+		// Mode copy is best effort. The copy already succeeded.
+		kernel32_setLastErrorFromErrno();
+	}
+	close(srcFd);
+	close(dstFd);
+	free(srcPath);
+	free(dstPath);
+	return ok;
+}
+
+BOOL WINAPI CopyFileW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileName, BOOL bFailIfExists) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("CopyFileW -> ");
+	if (!lpExistingFileName || !lpNewFileName) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	char *from = wideStringToString(lpExistingFileName, -1);
+	char *to = wideStringToString(lpNewFileName, -1);
+	BOOL result = CopyFileA(from, to, bFailIfExists);
+	free(from);
+	free(to);
+	return result;
+}
+
 BOOL WINAPI MoveFileA(LPCSTR lpExistingFileName, LPCSTR lpNewFileName) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("MoveFileA -> ");
@@ -2050,15 +2142,15 @@ BOOL WINAPI GetFileInformationByHandle(HANDLE hFile, LPBY_HANDLE_FILE_INFORMATIO
 	if (S_ISREG(st.st_mode)) {
 		lpFileInformation->dwFileAttributes |= FILE_ATTRIBUTE_NORMAL;
 	}
-	lpFileInformation->ftCreationTime = kDefaultFileInformationTime;
-	lpFileInformation->ftLastAccessTime = kDefaultFileInformationTime;
-	lpFileInformation->ftLastWriteTime = kDefaultFileInformationTime;
+	toFileTime(changeTimespec(&st), &lpFileInformation->ftCreationTime);
+	toFileTime(accessTimespec(&st), &lpFileInformation->ftLastAccessTime);
+	toFileTime(modifyTimespec(&st), &lpFileInformation->ftLastWriteTime);
 	lpFileInformation->dwVolumeSerialNumber = 0;
 	lpFileInformation->nFileSizeHigh = (DWORD)((uint64_t)st.st_size >> 32);
 	lpFileInformation->nFileSizeLow = (DWORD)((uint64_t)st.st_size & 0xFFFFFFFFULL);
 	lpFileInformation->nNumberOfLinks = 1;
-	lpFileInformation->nFileIndexHigh = 0;
-	lpFileInformation->nFileIndexLow = 0;
+	lpFileInformation->nFileIndexHigh = (DWORD)((uint64_t)st.st_ino >> 32);
+	lpFileInformation->nFileIndexLow = (DWORD)((uint64_t)st.st_ino & 0xFFFFFFFFULL);
 	return TRUE;
 }
 
