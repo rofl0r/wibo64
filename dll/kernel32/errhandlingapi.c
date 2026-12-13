@@ -1250,7 +1250,8 @@ __attribute__((no_stack_protector)) static void reportHostFault(int sig, siginfo
 
 	EXCEPTION_RECORD record;
 	memset(&record, 0, sizeof(record));
-	record.ExceptionAddress = toGuestPtr((void *)ip);
+	// A host fault ip can lie above the guest address range. Truncate it instead of trapping.
+	record.ExceptionAddress = (GUEST_PTR)(uintptr_t)ip;
 		if (sig == SIGSEGV || sig == SIGBUS) {
 			record.ExceptionCode = STATUS_ACCESS_VIOLATION;
 			record.NumberParameters = 2;
@@ -1379,8 +1380,11 @@ SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER lpTopLevelExceptionFilt
 
 LONG WINAPI UnhandledExceptionFilter(PEXCEPTION_POINTERS ExceptionInfo) {
 	HOST_CONTEXT_GUARD();
-	DEBUG_LOG("STUB: UnhandledExceptionFilter(%p)\n", ExceptionInfo);
-	return EXCEPTION_EXECUTE_HANDLER;
+	DEBUG_LOG("UnhandledExceptionFilter(%p)\n", ExceptionInfo);
+	if (!g_topLevelExceptionFilter) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	return call_LPTOP_LEVEL_EXCEPTION_FILTER(g_topLevelExceptionFilter, ExceptionInfo);
 }
 
 UINT WINAPI SetErrorMode(UINT uMode) {

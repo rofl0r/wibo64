@@ -351,7 +351,7 @@ $(VENDOR_DIR)/%.dll:
 FIXTURE_NAMES := test_external_dll test_dll_attach_failure test_thread_notifications \
 	test_bcrypt test_shlwapi test_oleaut32 test_ws2 test_charupperbuff test_charlowerbuff test_ischar \
 	test_resources test_threading test_temppath test_outputdebugstring test_fullpath \
-	test_oemconv test_gettempfilename test_getprocaddress test_getmodulehandleex test_tls test_tls_reloc \
+	test_oemconv test_copyfile test_console_title test_unhandled_filter test_gettempfilename test_getprocaddress test_getmodulehandleex test_tls test_tls_reloc \
 	test_fls test_fpu_state test_handleapi test_findfile test_getfileattributesex test_fileinfo_by_handle \
 	test_movefileex test_locale test_lstrcpyn test_critical_section test_synchapi \
 	test_processes test_heap test_heapvalidate test_actctx test_overlapped_io test_time \
