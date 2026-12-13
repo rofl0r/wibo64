@@ -161,9 +161,9 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   positive case is now verified with a real MSVC x64 buffer
   (`test/msvc64/test_setjmp_eh64.c`, needs `<setjmpex.h>`; see
   `docs/msvc64-toolchain.md`).
-- `AddVectoredExceptionHandler` is a stub, and the unhandled path skips VEH
-  and `__try`/`__except` chains before running the top-level filter.
-  `RtlCaptureContext` for 32-bit guests is unsupported and exits.
+- Vectored exception and continue handlers are implemented and run before
+  the SEH search. `RtlCaptureContext` for 32-bit guests is unsupported and
+  exits.
 
 ### Loader, files, processes, and system APIs
 

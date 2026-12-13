@@ -424,10 +424,24 @@ retry resumes with `resumeAtContext64`, which jumps away without `sigreturn`.
 It unblocks the fault signals first, or the next guest fault is killed by
 the kernel instead of reaching the fault handler.
 
+## Vectored handlers
+
+`AddVectoredExceptionHandler` and `AddVectoredContinueHandler` keep
+process-wide lists in call order (`First` inserts at the head, otherwise
+the tail). Dispatch runs the vectored exception handlers before the SEH
+search on both fault and raise paths. `EXCEPTION_CONTINUE_EXECUTION`
+resumes with the edited context unless a continue handler continues the
+search. Continue handlers also run after an SEH continue on the raise
+path. On the raise path a changed context still cannot resume (the
+RaiseException host frame would have to be discarded), as before.
+Wine does not invoke continue handlers on the fault-continue path in
+the fixtures; wibo does. See `test/test_veh.c` and
+`test/test_veh64.c`.
+
 ## Not yet implemented
 
 - None in unwind dispatch. Remaining EH limits are in the per-width lists
-  above (frame-pointer walk, register restore, VEH, capture context).
+  above (frame-pointer walk, register restore, capture context).
 
 ## Verification
 
