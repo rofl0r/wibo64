@@ -912,6 +912,28 @@ void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_
 	_exit(1);
 }
 
+void kernel32_guestCallerRegs(uint32_t *ebx, uint32_t *esi, uint32_t *edi, uint32_t *ebp, uint32_t *eip,
+							  uint32_t *esp, uint32_t argBytes) {
+	(void)ebx;
+	(void)esi;
+	(void)edi;
+	(void)ebp;
+	(void)eip;
+	(void)esp;
+	(void)argBytes;
+	fprintf(stderr, "wibo: setjmp is not supported on this host\n");
+	_exit(1);
+}
+
+void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax) {
+	(void)esp;
+	(void)ebp;
+	(void)eip;
+	(void)eax;
+	fprintf(stderr, "wibo: longjmp is not supported on this host\n");
+	_exit(1);
+}
+
 void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame) {
 	(void)record;
 	fprintf(stderr, "wibo: C++ exceptions are not supported on this host; cannot unwind below 0x%llx\n",
@@ -1215,6 +1237,55 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 
 void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD *record, uint64_t returnValue) {
 	unwindGuest(targetFrame, (uint32_t)targetFrame, targetIp, NULL, NULL, record, returnValue);
+}
+
+// Guest callee-saved registers and continuation of the innermost guest caller (the g2h thunk slots).
+// esp is the caller's stack pointer before it pushed this call's arguments.
+void kernel32_guestCallerRegs(uint32_t *ebx, uint32_t *esi, uint32_t *edi, uint32_t *ebp, uint32_t *eip,
+							  uint32_t *esp, uint32_t argBytes) {
+	const GuestLink *link = currentThreadTeb->GuestCallFrame;
+	const uint32_t *slots = (const uint32_t *)(uintptr_t)link->guestSp;
+	linkGuestRegs(link, ebx, esi, edi);
+#if defined(__x86_64__)
+	*ebp = slots[kRaiseSlotEbp / 4];
+	*eip = slots[kRaiseSlotEip / 4];
+	*esp = (uint32_t)(link->guestSp + kRaiseSlotEsp + argBytes);
+#else
+	*ebp = slots[kRaiseSlotEbp / 4];
+	*eip = slots[kRaiseSlotEip / 4];
+	*esp = slots[kRaiseSlotEsp / 4] + argBytes;
+#endif
+}
+
+// Resumes guest code at an exact register state, discarding host frames to the innermost link.
+void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax) {
+	TEB *teb = currentThreadTeb;
+	const GuestLink *link = teb->GuestCallFrame;
+	GuestLanding state;
+	memset(&state, 0, sizeof(state));
+	state.eip = eip;
+	state.esp = esp;
+	state.ebp = ebp;
+	state.eax = eax;
+	linkGuestRegs(link, &state.ebx, &state.esi, &state.edi);
+	state.fs = teb->CurrentFsSelector;
+	state.gs = teb->CurrentGsSelector;
+	teb->GuestBoundary = (void *)link->boundary;
+	teb->GuestCallFrame = (void *)link->prev;
+	teb->CurrentStackPointer = (void *)linkHostSp(link);
+#if defined(__i386__)
+	uint16_t hostFs, hostGs;
+	__asm__("mov %%fs, %0" : "=r"(hostFs));
+	__asm__("mov %%gs, %0" : "=r"(hostGs));
+	teb->CurrentFsSelector = hostFs;
+	teb->CurrentGsSelector = hostGs;
+	wiboLandGuest(&state);
+#else
+	if (syscall(SYS_arch_prctl, ARCH_SET_FS, (unsigned long)(uintptr_t)teb) != 0) {
+		_exit(1);
+	}
+	wiboLandGuest32(&state);
+#endif
 }
 
 void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_RECORD *record, GuestUnwindHook hook,
