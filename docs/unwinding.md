@@ -301,10 +301,14 @@ Deviations from Wine:
 - A SIG_IGN disposition continues execution for SIGFPE and continues the
   search for SIGSEGV and SIGILL. Wine resumes in every case, which would
   loop on a faulting instruction.
-- `__CppXcptFilter` returns CONTINUE_SEARCH for the C++ exception code and
-  defers to `_XcptFilter` for everything else. Wine's check looks inverted,
-  so its filter always continues the search. This follows the intended
-  MS semantic, but it is not checked against the MS CRT disassembly.
+- `__CppXcptFilter` runs only when its first argument is the C++ code
+  (0xE06D7363); any other value continues the search without dispatching.
+  With the C++ code it defers to `_XcptFilter`, which dispatches on the
+  `ExceptionRecord` code inside the pointers argument and ignores its
+  own first argument. Verified against the Wine CRT disassembly
+  (32-bit and 64-bit bodies match) and by mismatched-argument probes.
+  A C++ record code passes through in both filters because it has no
+  signal mapping.
 
 ## Win64 guests (PE32+, wibo64 on x86_64)
 

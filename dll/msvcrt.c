@@ -4587,10 +4587,17 @@ int CDECL msvcrt__XcptFilter(NTSTATUS ex, void *ptr) {
 	return xcptFilter(ptr);
 }
 
-// C++ exceptions pass through; hardware faults are dispatched to signal handlers.
+// __CppXcptFilter runs only for the C++ exception code passed as its
+// first argument; anything else continues the search without dispatching.
+// With the C++ code it defers to _XcptFilter, which dispatches on the
+// record code inside ptr and ignores its own first argument. Verified
+// against the Wine CRT disassembly (32-bit and 64-bit bodies match) and
+// by mismatched-argument probes: __CppXcptFilter(AV) never dispatches,
+// __CppXcptFilter(Cxx, AV-record) dispatches SIGSEGV, and a C++ record
+// code passes through in both filters because it has no signal mapping.
 int CDECL msvcrt___CppXcptFilter(NTSTATUS ex, void *ptr) {
 	HOST_CONTEXT_GUARD();
-	if ((uint32_t)ex == kCxxExceptionCode) {
+	if ((uint32_t)ex != kCxxExceptionCode) {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 	return xcptFilter(ptr);

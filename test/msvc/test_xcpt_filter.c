@@ -78,14 +78,38 @@ int main(void)
 	if (raise(SIGFPE) != 0 || g_sub != 0x8c)
 		return 20;
 
-	/* __CppXcptFilter passes C++ exceptions through, and dispatches other faults. */
+	/* __CppXcptFilter runs only when its first argument is the C++ code;
+	 * any other value continues the search without dispatching. With the
+	 * C++ code it defers to _XcptFilter, which dispatches on the record
+	 * code inside ptr and ignores its own first argument (Wine CRT
+	 * disassembly, 32-bit and 64-bit bodies match, plus mismatched-
+	 * argument probes): a C++ record passes through, an AV record
+	 * dispatches, and _XcptFilter dispatches whatever its first argument
+	 * is. With a non-C++ first argument __CppXcptFilter never dispatches,
+	 * even when the record code matches. */
+	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
+	g_calls = 0;
+	rec.ExceptionCode = 0xE06D7363UL;
+	if (__CppXcptFilter(0xE06D7363UL, &ep) != 0 || g_calls != 0)
+		return 30;
+	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
+	rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+	if (__CppXcptFilter(0xE06D7363UL, &ep) != -1 || g_calls != 1)
+		return 31;
+	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
+	g_calls = 0;
+	if (__CppXcptFilter(EXCEPTION_ACCESS_VIOLATION, &ep) != 0 || g_calls != 0)
+		return 32;
+	signal(SIGFPE, (void (__cdecl *)(int))fpeHandler);
+	g_calls = 0;
+	rec.ExceptionCode = EXCEPTION_FLT_DIVIDE_BY_ZERO;
+	if (__CppXcptFilter(EXCEPTION_FLT_DIVIDE_BY_ZERO, &ep) != 0 || g_calls != 0)
+		return 33;
 	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
 	g_calls = 0;
 	rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-	if (__CppXcptFilter(0xE06D7363UL, &ep) != 0 || g_calls != 0)
-		return 30;
-	if (__CppXcptFilter(EXCEPTION_ACCESS_VIOLATION, &ep) != -1 || g_calls != 1)
-		return 31;
+	if (_XcptFilter(0xE06D7363UL, &ep) != -1 || g_calls != 1)
+		return 34;
 
 	/* Codes without a handler mapping continue the search. */
 	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
@@ -100,15 +124,22 @@ int main(void)
 		return 41;
 	ep.ExceptionRecord = &rec;
 
-	/* SIG_IGN: an ignored FP fault resumes, while an ignored access violation keeps searching. */
+	/* SIG_IGN resumes for every mapped signal (Wine disassembly and probe:
+	 * AV, illegal and privileged instructions, and FP faults all return -1).
+	 * wibo dispatchSignal intentionally differs for SIGSEGV/SIGILL; see
+	 * docs/unwinding.md. */
 	signal(SIGFPE, SIG_IGN);
 	rec.ExceptionCode = EXCEPTION_FLT_DIVIDE_BY_ZERO;
 	if (_XcptFilter(rec.ExceptionCode, &ep) != -1)
 		return 50;
 	signal(SIGSEGV, SIG_IGN);
 	rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-	if (_XcptFilter(rec.ExceptionCode, &ep) != 0)
+	if (_XcptFilter(rec.ExceptionCode, &ep) != -1)
 		return 51;
+	signal(SIGILL, SIG_IGN);
+	rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+	if (_XcptFilter(EXCEPTION_ILLEGAL_INSTRUCTION, &ep) != -1)
+		return 52;
 
 	return 0;
 }
