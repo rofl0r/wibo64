@@ -161,6 +161,12 @@ BOOL WINAPI OemToCharA(LPCSTR lpszSrc, LPSTR lpszDst) {
 	return TRUE;
 }
 
+LPWSTR WINAPI CharNextW(LPCWSTR lpsz) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("CharNextW(%p)\n", lpsz);
+	return (LPWSTR)(*lpsz ? lpsz + 1 : lpsz);
+}
+
 LPSTR WINAPI CharNextA(LPCSTR lpsz) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("CharNextA(%p)\n", lpsz);

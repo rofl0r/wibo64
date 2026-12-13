@@ -998,6 +998,163 @@ SIZE_T CDECL msvcrt_wcslen(LPCWSTR str) {
 	return n;
 }
 
+LPWSTR CDECL msvcrt_wcschr(LPCWSTR str, int ch) {
+	HOST_CONTEXT_GUARD();
+	for (;; str++) {
+		if (*str == (WCHAR)ch) {
+			return (LPWSTR)str;
+		}
+		if (!*str) {
+			return NULL;
+		}
+	}
+}
+
+LPWSTR CDECL msvcrt_wcsstr(LPCWSTR str, LPCWSTR sub) {
+	HOST_CONTEXT_GUARD();
+	if (!*sub) {
+		return (LPWSTR)str;
+	}
+	for (; *str; str++) {
+		size_t i = 0;
+		while (sub[i] && str[i] == sub[i]) {
+			i++;
+		}
+		if (!sub[i]) {
+			return (LPWSTR)(str);
+		}
+	}
+	return NULL;
+}
+
+LPWSTR CDECL msvcrt_wcspbrk(LPCWSTR str, LPCWSTR set) {
+	HOST_CONTEXT_GUARD();
+	for (; *str; str++) {
+		for (size_t i = 0; set[i]; i++) {
+			if (*str == set[i]) {
+				return (LPWSTR)str;
+			}
+		}
+	}
+	return NULL;
+}
+
+SIZE_T CDECL msvcrt_wcsspn(LPCWSTR str, LPCWSTR set) {
+	HOST_CONTEXT_GUARD();
+	size_t n = 0;
+	while (str[n]) {
+		size_t i = 0;
+		while (set[i] && str[n] != set[i]) {
+			i++;
+		}
+		if (!set[i]) {
+			break;
+		}
+		n++;
+	}
+	return n;
+}
+
+SIZE_T CDECL msvcrt_wcscspn(LPCWSTR str, LPCWSTR set) {
+	HOST_CONTEXT_GUARD();
+	size_t n = 0;
+	while (str[n]) {
+		size_t i = 0;
+		while (set[i] && str[n] != set[i]) {
+			i++;
+		}
+		if (set[i]) {
+			break;
+		}
+		n++;
+	}
+	return n;
+}
+
+LPWSTR CDECL msvcrt_wcstok(LPWSTR str, LPCWSTR delim) {
+	HOST_CONTEXT_GUARD();
+	static __thread LPWSTR next;
+	if (!str) {
+		str = next;
+	}
+	if (!str || !*str) {
+		next = NULL;
+		return NULL;
+	}
+	while (*str && msvcrt_wcschr(delim, *str)) {
+		str++;
+	}
+	if (!*str) {
+		next = NULL;
+		return NULL;
+	}
+	LPWSTR start = str;
+	while (*str && !msvcrt_wcschr(delim, *str)) {
+		str++;
+	}
+	if (*str) {
+		*str++ = 0;
+		next = str;
+	} else {
+		next = NULL;
+	}
+	return start;
+}
+
+void *CDECL msvcrt_wmemcpy(void *dest, const void *src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return memcpy(dest, src, count * sizeof(WCHAR));
+}
+
+void *CDECL msvcrt_wmemmove(void *dest, const void *src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return memmove(dest, src, count * sizeof(WCHAR));
+}
+
+void *CDECL msvcrt_wmemchr(const void *buf, int ch, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	const WCHAR *w = (const WCHAR *)buf;
+	for (SIZE_T i = 0; i < count; i++) {
+		if (w[i] == (WCHAR)ch) {
+			return (void *)(w + i);
+		}
+	}
+	return NULL;
+}
+
+int CDECL msvcrt_wmemcmp(const void *a, const void *b, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	const WCHAR *wa = (const WCHAR *)a;
+	const WCHAR *wb = (const WCHAR *)b;
+	for (SIZE_T i = 0; i < count; i++) {
+		if (wa[i] != wb[i]) {
+			return (int)wa[i] - (int)wb[i];
+		}
+	}
+	return 0;
+}
+
+void *CDECL msvcrt_wmemset(void *dst, int ch, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	WCHAR *w = (WCHAR *)dst;
+	for (SIZE_T i = 0; i < count; i++) {
+		w[i] = (WCHAR)ch;
+	}
+	return dst;
+}
+
+double CDECL msvcrt_wcstod(LPCWSTR str, LPWSTR *end) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	char *narrowEnd = NULL;
+	double v = strtod(narrow, &narrowEnd);
+	if (end) {
+		*end = (LPWSTR)(str + (narrowEnd - narrow));
+	}
+	free(narrow);
+	return v;
+}
+
 int CDECL msvcrt_wcscmp(LPCWSTR a, LPCWSTR b) {
 	HOST_CONTEXT_GUARD();
 	while (*a && *a == *b) {
@@ -4195,6 +4352,205 @@ char *CDECL msvcrt__mktemp(char *tmpl) {
 	return NULL;
 }
 
+void *CDECL msvcrt__wfopen(LPCWSTR filename, LPCWSTR mode) {
+	HOST_CONTEXT_GUARD();
+	char *nFile = wstr_to_ascii(filename, SIZE_MAX);
+	char *nMode = wstr_to_ascii(mode, SIZE_MAX);
+	void *rc = msvcrt_fopen(nFile, nMode);
+	free(nFile);
+	free(nMode);
+	return rc;
+}
+
+void *CDECL msvcrt__wfreopen(LPCWSTR filename, LPCWSTR mode, void *stream) {
+	HOST_CONTEXT_GUARD();
+	char *nFile = wstr_to_ascii(filename, SIZE_MAX);
+	char *nMode = wstr_to_ascii(mode, SIZE_MAX);
+	void *rc = msvcrt_freopen(nFile, nMode, stream);
+	free(nFile);
+	free(nMode);
+	return rc;
+}
+
+int CDECL msvcrt__wcreat(LPCWSTR filename, int pmode) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(filename, SIZE_MAX);
+	int rc = openMsFlags(narrow, MS_O_CREAT | 1 | MS_O_TRUNC, pmode);
+	free(narrow);
+	return rc;
+}
+
+static LPWSTR widenNumberResult(LPWSTR buf, const char *narrow) {
+	size_t len = strlen(narrow);
+	for (size_t i = 0; i <= len; i++) {
+		buf[i] = (uint16_t)(unsigned char)narrow[i];
+	}
+	return buf;
+}
+
+char *CDECL msvcrt__i64toa(long long value, LPSTR buffer, int radix) {
+	HOST_CONTEXT_GUARD();
+	if (radix < 2 || radix > 36) {
+		errno = EINVAL;
+		return NULL;
+	}
+	int neg = value < 0;
+	unsigned long long v = neg ? (unsigned long long)(-(value + 1)) + 1 : (unsigned long long)value;
+	char tmp[66];
+	int i = 0;
+	do {
+		unsigned digit = (unsigned)(v % (unsigned long long)radix);
+		tmp[i++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+		v /= (unsigned long long)radix;
+	} while (v);
+	int k = 0;
+	if (neg) {
+		buffer[k++] = '-';
+	}
+	while (i > 0) {
+		buffer[k++] = tmp[--i];
+	}
+	buffer[k] = '\0';
+	return buffer;
+}
+
+int CDECL msvcrt_system(LPCSTR command) {
+	HOST_CONTEXT_GUARD();
+	return system(command);
+}
+
+LPWSTR CDECL msvcrt__itow(int value, LPWSTR buf, int radix) {
+	HOST_CONTEXT_GUARD();
+	char narrow[34];
+	msvcrt__itoa(value, narrow, radix);
+	return widenNumberResult(buf, narrow);
+}
+
+LPWSTR CDECL msvcrt__ltow(long value, LPWSTR buf, int radix) {
+	HOST_CONTEXT_GUARD();
+	char narrow[34];
+	msvcrt__ltoa(value, narrow, radix);
+	return widenNumberResult(buf, narrow);
+}
+
+LPWSTR CDECL msvcrt__i64tow(long long value, LPWSTR buf, int radix) {
+	HOST_CONTEXT_GUARD();
+	char narrow[66];
+	msvcrt__i64toa(value, narrow, radix);
+	return widenNumberResult(buf, narrow);
+}
+
+LPWSTR CDECL msvcrt__ui64tow(unsigned long long value, LPWSTR buf, int radix) {
+	HOST_CONTEXT_GUARD();
+	char narrow[66];
+	msvcrt__ui64toa(value, narrow, radix);
+	return widenNumberResult(buf, narrow);
+}
+
+double CDECL msvcrt__wtof(LPCWSTR str) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	double v = atof(narrow);
+	free(narrow);
+	return v;
+}
+
+int CDECL msvcrt__wtoi(LPCWSTR str) {
+	HOST_CONTEXT_GUARD();
+	return (int)msvcrt__wtol(str);
+}
+
+long long CDECL msvcrt__wtoi64(LPCWSTR str) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	long long v = strtoll(narrow, NULL, 10);
+	free(narrow);
+	return v;
+}
+
+long CDECL msvcrt__wtol(LPCWSTR str) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	long v = atol(narrow);
+	free(narrow);
+	return v;
+}
+
+void CDECL msvcrt__wsearchenv(LPCWSTR file, LPCWSTR varname, LPWSTR pathbuf) {
+	HOST_CONTEXT_GUARD();
+	char *nFile = wstr_to_ascii(file, SIZE_MAX);
+	char *nVar = wstr_to_ascii(varname, SIZE_MAX);
+	char narrow[PATH_MAX];
+	msvcrt__searchenv(nFile, nVar, narrow);
+	free(nFile);
+	free(nVar);
+	for (size_t i = 0; i < PATH_MAX - 1 && narrow[i]; i++) {
+		pathbuf[i] = (uint16_t)(unsigned char)narrow[i];
+		pathbuf[i + 1] = 0;
+	}
+}
+
+int CDECL msvcrt__wsystem(LPCWSTR command) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(command, SIZE_MAX);
+	int rc = msvcrt_system(narrow);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__creat(LPCSTR filename, int pmode) {
+	HOST_CONTEXT_GUARD();
+	return openMsFlags(filename, MS_O_CREAT | 1 | MS_O_TRUNC, pmode);
+}
+
+void *CDECL msvcrt__fdopen(int fd, LPCSTR mode) {
+	HOST_CONTEXT_GUARD();
+	char hostMode[5];
+	if (!mode || !hostOpenMode(mode, hostMode) || fd < 0) {
+		errno = EINVAL;
+		return NULL;
+	}
+	size_t idx = 3;
+	while (idx < MSVCRT_IOB_COUNT && g_hostStreams[idx]) {
+		idx++;
+	}
+	if (idx == MSVCRT_IOB_COUNT) {
+		errno = EMFILE;
+		return NULL;
+	}
+	FILE *f = fdopen(fd, hostMode);
+	if (!f) {
+		return NULL;
+	}
+	g_hostStreams[idx] = f;
+	return g_iob + idx * MSVCRT_FILE_SIZE;
+}
+
+void *CDECL msvcrt__wfdopen(int fd, LPCWSTR mode) {
+	HOST_CONTEXT_GUARD();
+	char *nMode = wstr_to_ascii(mode, SIZE_MAX);
+	void *rc = msvcrt__fdopen(fd, nMode);
+	free(nMode);
+	return rc;
+}
+
+LPWSTR CDECL msvcrt__wmktemp(LPWSTR tmpl) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(tmpl, SIZE_MAX);
+	char *rc = msvcrt__mktemp(narrow);
+	if (!rc) {
+		free(narrow);
+		return NULL;
+	}
+	size_t len = strlen(narrow);
+	for (size_t i = 0; i <= len; i++) {
+		tmpl[i] = (uint16_t)(unsigned char)narrow[i];
+	}
+	free(narrow);
+	return tmpl;
+}
+
+
 // Collapses "." and ".." in an absolute '/'-separated host path.
 static char *lexicalNormalize(const char *abs) {
 	size_t len = strlen(abs);
@@ -4471,6 +4827,105 @@ LPWSTR CDECL msvcrt_wcsncpy(LPWSTR dest, LPCWSTR src, SIZE_T count) {
 int CDECL msvcrt_iswprint(int ch) {
 	HOST_CONTEXT_GUARD();
 	return iswprint((wint_t)ch);
+}
+
+int CDECL msvcrt_towupper(int ch) {
+	HOST_CONTEXT_GUARD();
+	return towupper((wint_t)ch);
+}
+
+int CDECL msvcrt_towlower(int ch) {
+	HOST_CONTEXT_GUARD();
+	return towlower((wint_t)ch);
+}
+
+int CDECL msvcrt_iswalpha(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswalpha((wint_t)ch);
+}
+
+int CDECL msvcrt_iswdigit(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswdigit((wint_t)ch);
+}
+
+int CDECL msvcrt_iswspace(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswspace((wint_t)ch);
+}
+
+int CDECL msvcrt_iswupper(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswupper((wint_t)ch);
+}
+
+int CDECL msvcrt_iswlower(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswlower((wint_t)ch);
+}
+
+int CDECL msvcrt_iswalnum(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswalnum((wint_t)ch);
+}
+
+int CDECL msvcrt_iswcntrl(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswcntrl((wint_t)ch);
+}
+
+int CDECL msvcrt_iswgraph(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswgraph((wint_t)ch);
+}
+
+int CDECL msvcrt_iswpunct(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswpunct((wint_t)ch);
+}
+
+int CDECL msvcrt_iswxdigit(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswxdigit((wint_t)ch);
+}
+
+int CDECL msvcrt_iswascii(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ch >= 0 && ch <= 0x7F;
+}
+
+int CDECL msvcrt_iswctype(int ch, int desc) {
+	HOST_CONTEXT_GUARD();
+	unsigned int bits = 0;
+	wint_t wc = (wint_t)ch;
+	if (iswupper(wc)) {
+		bits |= 0x0001;
+	}
+	if (iswlower(wc)) {
+		bits |= 0x0002;
+	}
+	if (iswdigit(wc)) {
+		bits |= 0x0004;
+	}
+	if (iswspace(wc)) {
+		bits |= 0x0008;
+	}
+	if (iswpunct(wc)) {
+		bits |= 0x0010;
+	}
+	if (iswcntrl(wc)) {
+		bits |= 0x0020;
+	}
+	if (wc == L' ' || wc == L'\t') {
+		bits |= 0x0040;
+	}
+	if (iswxdigit(wc)) {
+		bits |= 0x0080;
+	}
+	if (iswalpha(wc)) {
+		bits |= 0x0100;
+	}
+	return (bits & (unsigned int)desc) != 0 && desc != 0;
 }
 
 void CDECL msvcrt__c_exit(void) {
