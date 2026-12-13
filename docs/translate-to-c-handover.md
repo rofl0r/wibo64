@@ -193,3 +193,23 @@ Open: `longjmp` does not run unwind handlers for skipped frames and
 aborts for 64-bit guests. Wine-DLL builds still lack a `Lib/` in the
 MSVC 7 tarball; `run.sh` uses generated `.def` libraries plus the
 MSVC 6 `Include` for `windows.h`, as before.
+
+## Session update 2 (MSVC 7.1 tools audit)
+
+- cl, link, lib, ml (assembles COFF objects), dumpbin /HEADERS and
+  undname now work under the default wibo32. undname demangles via the
+  new __unDName subset in dll/msvcrt.c. dumpbin /HEADERS output differs
+  from Wine only by a stray '%' at the start of the data-directory
+  lines (still open, cosmetic).
+- editbin works through the new builtin imagehlp module
+  (ImageNtHeader, CheckSumMappedFile, MapFileAndCheckSum).
+- nmake parses makefiles and its up-to-date path exits 0. Recipe
+  execution needs a command processor (COMSPEC/cmd.exe), which wibo
+  does not provide. feof/ferror now publish MS FILE _flag bits, which
+  nmake's lexer needs at end of file.
+- rc.exe /? works. Real compiles still abort in the CRT cleanup in
+  rc.exe itself: the second SetConsoleCtrlHandler call in its CRT
+  init helper jumps through a zeroed esi after the RCDLL worker
+  returns. The clobber happens inside the worker's HeapDestroy
+  cleanup (slot 0x7ffef1f4 changes between HeapDestroy and the next
+  VirtualQuery). Still open.
