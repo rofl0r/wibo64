@@ -151,6 +151,28 @@ HRESULT WINAPI CLSIDFromString(LPCWSTR lpsz, GUID *pclsid) {
 	return parseGuidString(begin, end, pclsid);
 }
 
+int WINAPI StringFromGUID2(GUID *guid, LPWSTR buffer, int cbSize) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("StringFromGUID2(%p, %p, %d)\n", guid, buffer, cbSize);
+	if (!guid || !buffer || cbSize <= 0) {
+		return 0;
+	}
+	// The text is 38 characters plus terminator. Wine needs 39 slots and
+	// returns that count. Short buffers get only a terminator and 0.
+	if (cbSize < 39) {
+		buffer[0] = 0;
+		return 0;
+	}
+	char narrow[40];
+	snprintf(narrow, sizeof(narrow), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", guid->Data1, guid->Data2,
+			 guid->Data3, guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3], guid->Data4[4],
+			 guid->Data4[5], guid->Data4[6], guid->Data4[7]);
+	for (size_t i = 0; i < 39; i++) {
+		buffer[i] = (uint16_t)(unsigned char)narrow[i];
+	}
+	return 39;
+}
+
 #include "ole32_trampolines.h"
 
 const ModuleStub lib_ole32 = {
