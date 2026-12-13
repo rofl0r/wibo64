@@ -80,13 +80,14 @@ void guardFinally(void (*body)(void));
 static void longjmpBody(void) { longjmp_ms(jb, 7); }
 
 static int case_finally(void) {
-	int v = setjmpex_ms(jb, (void *)(uintptr_t)1);
+	int v = setjmpex_ms(jb, NULL);
 	if (v == 0) {
 		guardFinally(longjmpBody);
 		return 99;
 	}
 	return v;
 }
+
 
 int main(void) {
 	HMODULE msvcrt = LoadLibraryA("msvcrt.dll");

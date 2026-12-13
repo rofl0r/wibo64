@@ -6158,8 +6158,12 @@ LPWSTR CDECL msvcrt__ultow(unsigned long value, LPWSTR buf, int radix) {
 #if defined(WIBO_GUEST64)
 // PE32+ jmp_buf (_JUMP_BUFFER): callee-saved registers, then rsp/rip of the
 // continuation, plus the frame registration used by EH cleanups on longjmp.
+// Wine/NTDLL _setjmp layout: [0]=registration argument, then callee-saved
+// registers with rsp at +0x10 and the continuation rip at +0x50.
 typedef struct {
+	uint64_t registration;
 	uint64_t rbx;
+	uint64_t rsp;
 	uint64_t rbp;
 	uint64_t rsi;
 	uint64_t rdi;
@@ -6167,9 +6171,7 @@ typedef struct {
 	uint64_t r13;
 	uint64_t r14;
 	uint64_t r15;
-	uint64_t rsp;
 	uint64_t rip;
-	uint64_t registration;
 	uint64_t tryLevel;
 	uint64_t cookie;
 	uint64_t unwindFunc;
@@ -6197,8 +6199,7 @@ static void setjmp64Capture(void *buf, void *registrationArg) {
 	// exactly the state just after _setjmp returns.
 	jb->rsp = ctx.Rsp;
 	jb->rip = ctx.Rip;
-	jb->registration = registrationArg ? (uint64_t)(uintptr_t)registrationArg
-									   : (uint64_t)(uintptr_t)currentThreadTeb->Tib.ExceptionList;
+	jb->registration = registrationArg ? (uint64_t)(uintptr_t)registrationArg : 0;
 	jb->tryLevel = 0;
 	jb->cookie = 0x56433230ull;
 	jb->unwindFunc = 0;
@@ -6270,6 +6271,12 @@ int CDECL msvcrt_longjmp(void *buf, int value) {
 	HOST_CONTEXT_GUARD();
 #if defined(WIBO_GUEST64)
 	const MsJmpBuf64 *jb = (const MsJmpBuf64 *)buf;
+	if (jb->registration) {
+		// EH-compiler shape (Wine NTDLL_longjmp): [0] is the target frame's
+		// establisher and [0x50] the continuation. Unwind cleanups above it,
+		// then land on the captured context regardless of unwind success.
+		kernel32_longjmpUnwind64(jb->registration);
+	}
 	WiboWin64Context ctx;
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.ContextFlags = CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_INTEGER;
