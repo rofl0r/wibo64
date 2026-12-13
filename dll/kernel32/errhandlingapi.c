@@ -580,8 +580,20 @@ static void guestCallContext(const GuestCallRecord *rec, WiboWin64Context *ctx) 
 	ctx->R13 = rec->r13;
 	ctx->R14 = rec->r14;
 	ctx->R15 = rec->r15;
+	// Best-effort XMM capture: the host registers at this point. Host code
+	// between the guest call and here may have clobbered volatile XMM
+	// registers; the fault path captures exactly from the signal frame.
+#if defined(__x86_64__)
+	unsigned char fxsave[512] __attribute__((aligned(16)));
+	__asm__ volatile("fxsave %0" : "=m"(fxsave));
+	memcpy(&ctx->FltSave.MxCsr, fxsave + 24, sizeof(ctx->FltSave.MxCsr));
+	memcpy(ctx->FltSave.XmmRegisters, fxsave + 160, sizeof(ctx->FltSave.XmmRegisters));
+#endif
 }
 
+// The signal frame's FXSAVE area (glibc and musl agree: mxcsr, then sixteen
+// XMM registers). Read and written through raw offsets so no libc fpstate
+// type is named; both layouts put mxcsr at byte 24 and xmm at byte 160.
 static void contextFromUcontext(const ucontext_t *uc, WiboWin64Context *ctx) {
 	const greg_t *g = uc->uc_mcontext.gregs;
 	WiboContext64 regs;
@@ -590,6 +602,13 @@ static void contextFromUcontext(const ucontext_t *uc, WiboWin64Context *ctx) {
 		regs.gpr[i] = (uint64_t)g[kGuestGprRegs[i]];
 	}
 	regs.rip = (uint64_t)g[REG_RIP];
+#if defined(__linux__)
+	if (uc->uc_mcontext.fpregs) {
+		const unsigned char *fp = (const unsigned char *)uc->uc_mcontext.fpregs;
+		memcpy(&regs.mxcsr, fp + 24, sizeof(regs.mxcsr));
+		memcpy(regs.xmm, fp + 160, sizeof(regs.xmm));
+	}
+#endif
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->ContextFlags = CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_INTEGER;
 	wibo_contextFromUnwind(&regs, ctx);
@@ -605,6 +624,13 @@ static void contextToUcontext(const WiboWin64Context *ctx, ucontext_t *uc) {
 	}
 	g[REG_RIP] = (greg_t)regs.rip;
 	g[REG_EFL] = (greg_t)ctx->EFlags;
+#if defined(__linux__)
+	if (uc->uc_mcontext.fpregs) {
+		unsigned char *fp = (unsigned char *)uc->uc_mcontext.fpregs;
+		memcpy(fp + 24, &regs.mxcsr, sizeof(regs.mxcsr));
+		memcpy(fp + 160, regs.xmm, sizeof(regs.xmm));
+	}
+#endif
 }
 
 // Establishers of the frames whose UHANDLER has already run in an unwind that is still in progress, plus the
@@ -831,11 +857,35 @@ static GuestWalkResult guestDispatch(GuestWalk *w, const WiboContext64 *start, b
 // Resumes guest code at ctx and drops the host frames above ctx's stack pointer. Never returns.
 // The registers are read into the stub's argument array first, and the stub loads rsp last, since the array
 // lives in host frames that the switch abandons and a signal delivered after the switch could overwrite it.
+// Second argument: XMM state block (sixteen 128-bit registers, then mxcsr).
+// Loaded before the GPRs, from %r11, which the GPR loads then overwrite with
+// the guest rip. %r10 keeps the GPR array base throughout.
 __asm__(".text\n"
 		".globl wiboResumeUnwind64\n"
 		".type wiboResumeUnwind64, @function\n"
 		"wiboResumeUnwind64:\n"
 		"\tmovq %rdi, %r10\n"
+		"\tmovq %rsi, %r11\n"
+		"\tmovdqu 0(%r11), %xmm0\n"
+		"\tmovdqu 16(%r11), %xmm1\n"
+		"\tmovdqu 32(%r11), %xmm2\n"
+		"\tmovdqu 48(%r11), %xmm3\n"
+		"\tmovdqu 64(%r11), %xmm4\n"
+		"\tmovdqu 80(%r11), %xmm5\n"
+		"\tmovdqu 96(%r11), %xmm6\n"
+		"\tmovdqu 112(%r11), %xmm7\n"
+		"\tmovdqu 128(%r11), %xmm8\n"
+		"\tmovdqu 144(%r11), %xmm9\n"
+		"\tmovdqu 160(%r11), %xmm10\n"
+		"\tmovdqu 176(%r11), %xmm11\n"
+		"\tmovdqu 192(%r11), %xmm12\n"
+		"\tmovdqu 208(%r11), %xmm13\n"
+		"\tmovdqu 224(%r11), %xmm14\n"
+		"\tmovdqu 240(%r11), %xmm15\n"
+		"\tmovl 256(%r11), %eax\n"
+		"\tpush %rax\n"
+		"\tldmxcsr (%rsp)\n"
+		"\tpop %rax\n"
 		"\tmovq 80(%r10), %rax\n"
 		"\tmovq 88(%r10), %rcx\n"
 		"\tmovq 96(%r10), %rdx\n"
@@ -854,7 +904,7 @@ __asm__(".text\n"
 		"\tjmp *%r11\n"
 		".size wiboResumeUnwind64, .-wiboResumeUnwind64\n"
 		".previous\n");
-void wiboResumeUnwind64(const uint64_t regs[15]) __attribute__((noreturn));
+void wiboResumeUnwind64(const uint64_t regs[15], const void *xmmState) __attribute__((noreturn));
 
 bool kernel32_guestCallerContext64(WiboWin64Context *ctx) {
 	const GuestCallRecord *rec = currentThreadTeb->GuestCallFrame;
@@ -889,7 +939,16 @@ __attribute__((noreturn)) static void resumeAtContext64(const WiboWin64Context *
 	dropAbandonedGuestCallRecords(ctx->Rsp);
 	uint64_t regs[15] = {ctx->Rip, ctx->Rsp,  ctx->Rbp, ctx->Rbx, ctx->Rsi,  ctx->Rdi, ctx->R12, ctx->R13,
 						 ctx->R14, ctx->R15, ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->R8,  ctx->R9};
-	wiboResumeUnwind64(regs);
+	// XMM state for the stub: the sixteen registers, then mxcsr. Contexts
+	// built without a fault (setjmp capture and frame walks from call
+	// records) carry zeroes here unless a capture filled them.
+	struct {
+		uint64_t xmm[16][2];
+		uint32_t mxcsr;
+	} xmmState;
+	memcpy(xmmState.xmm, ctx->FltSave.XmmRegisters, sizeof(xmmState.xmm));
+	xmmState.mxcsr = ctx->FltSave.MxCsr;
+	wiboResumeUnwind64(regs, &xmmState);
 }
 
 void kernel32_landAt64(const WiboWin64Context *ctx) {

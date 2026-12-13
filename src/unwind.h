@@ -37,6 +37,7 @@ typedef struct {
 	uint64_t gpr[16];
 	uint64_t rip;
 	uint64_t xmm[16][2];
+	uint32_t mxcsr;
 } WiboContext64;
 
 typedef struct {

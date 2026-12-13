@@ -102,6 +102,7 @@ static inline void wibo_contextToUnwind(const WiboWin64Context *context, WiboCon
 		out->xmm[i][1] = context->FltSave.XmmRegisters[i].High;
 	}
 	out->rip = context->Rip;
+	out->mxcsr = context->FltSave.MxCsr;
 }
 
 static inline void wibo_contextFromUnwind(const WiboContext64 *in, WiboWin64Context *context) {
@@ -114,6 +115,7 @@ static inline void wibo_contextFromUnwind(const WiboContext64 *in, WiboWin64Cont
 		context->FltSave.XmmRegisters[i].High = in->xmm[i][1];
 	}
 	context->Rip = in->rip;
+	context->FltSave.MxCsr = in->mxcsr;
 }
 
 // Values returned by a language handler. They match the winnt.h EXCEPTION_DISPOSITION enumeration, except
