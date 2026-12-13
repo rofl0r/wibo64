@@ -155,7 +155,10 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   directly. Landing selects the guest link covering the captured esp, so
   cross-depth longjmps work. PE32+ `_setjmp`/`longjmp` capture and land
   through a full context; a nonzero `_setjmpex` registration first runs
-  the unwind cleanup pass, matching Wine's `NTDLL_longjmp` split.
+  the unwind cleanup pass, matching Wine's `NTDLL_longjmp` split. The
+  positive case is now verified with a real MSVC x64 buffer
+  (`test/msvc64/test_setjmp_eh64.c`, needs `<setjmpex.h>`; see
+  `docs/msvc64-toolchain.md`).
 - `AddVectoredExceptionHandler` is a stub, and the unhandled path skips VEH
   and `__try`/`__except` chains before running the top-level filter.
   `RtlCaptureContext` for 32-bit guests is unsupported and exits.

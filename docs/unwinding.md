@@ -147,6 +147,13 @@ Landing paths:
   0 there and land directly without running `__finally` scopes (verified
   by fixture). wibo mirrors that: a nonzero registration runs
   `kernel32_longjmpUnwind64` first, then lands on the captured context.
+  A compiler-produced buffer needs `<setjmpex.h>`, which maps `setjmp`
+  to `_setjmpex` with the frame rsp as the registration argument; plain
+  `setjmp` maps to `_setjmp` and stores 0. The positive case is verified
+  end to end with MSVC 14.29 x64 (`test/msvc64/test_setjmp_eh64.c`):
+  `longjmp` from a deep call runs both crossed `__finally` scopes,
+  innermost first, identically under Wine and wibo. See
+  `docs/msvc64-toolchain.md`.
 
 ### MSVC structured exceptions (`_except_handler3`, PE32)
 
