@@ -129,6 +129,61 @@ CI jobs `macos-*` in `.github/workflows/ci.yml` are the only real check for thes
 - `dll/ntdll.c:601`: `NtQueryInformationFile` info classes are unsupported.
 - `dll/rpcrt4.h:34`: `#ifndef __x86_64__ // TODO`.
 
+## Known issues and limitations (consolidated)
+
+This is the single list to check before claiming a guest failure is new. It
+consolidates `docs/unwinding.md`, `docs/translation-fixes.md`, and the source
+TODOs. Keep it current when a limitation is fixed or a new one is found.
+
+### Exception handling and longjmp
+
+- PE32 C++ functions whose FuncInfo has an IP-to-state map
+  (`nIpMapEntries != 0`) abort. The fixtures checked so far do not produce a
+  map; other compiler outputs may.
+- Exit unwinds (`RtlUnwindEx` with a NULL target) and collided unwinds are not
+  supported on either guest bitness. A nested `RtlUnwindEx` from inside a
+  32-bit unwind handler is fatal. A 32-bit unwind handler that does not return
+  `ExceptionContinueSearch` is fatal.
+- The 32-bit unwind walk depends on an EBP chain and fails for frames built
+  without frame pointers. Landing restores EBX/ESI/EDI approximately from the
+  link record and does not restore EFLAGS. Win64 landing does not restore
+  XMM/MXCSR.
+- Frames discarded by an unwind or longjmp do not return through host code, so
+  host locks held in that span can stay held.
+- 32-bit `longjmp` does not run unwind handlers for skipped frames, and the
+  current capture/landing only works when setjmp and longjmp are reached at
+  the same host-call depth. 64-bit `longjmp` aborts.
+- `AddVectoredExceptionHandler` is a stub, and the unhandled path skips VEH
+  and `__try`/`__except` chains before running the top-level filter.
+  `RtlCaptureContext` for 32-bit guests is unsupported and exits.
+
+### Loader, files, processes, and system APIs
+
+- Delay-load imports are not implemented (`__delayLoadHelper2`).
+- `LoadLibrary*` `dwFlags` are not handled.
+- File share-mode verification and several access checks are TODOs in
+  `dll/kernel32/fileapi.c`. `SetFileAttributesA` is a no-op that returns
+  success, and `SetFileTime` does not support creation time.
+- `NtQueryInformationFile` returns `STATUS_INVALID_INFO_CLASS` for unsupported
+  info classes.
+- `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
+- Process/thread TODOs remain: abandoned-mutex handling, current-thread
+  handle behavior, access rights recorded as `0`, and `lpStartupInfo` ignored
+  by `CreateProcess`.
+- Assorted stubs return defaults or no-ops instead of full behavior in areas
+  including console mode/input, token information and impersonation, crypto
+  contexts, COM activation, RPC calls, drive/volume information, locale
+  queries, and heap validation.
+
+### Platforms and tools
+
+- nmake recipes that need `COMSPEC`/`cmd.exe` cannot run; wibo does not
+  provide a command processor.
+- The macOS CI jobs are disabled. Re-enable them only after the Darwin
+  `mcontext64` accessors are implemented and verified on a real macOS run.
+- The session 3 `lea ebp`/`lea esp` anomaly in allocated pages did not
+  reproduce on current HEAD. Session 4 left the `__EH_prolog` stub unchanged.
+
 ## Build and test commands (from `AGENTS.md`)
 
 - `make` builds `./wibo32`, and `./wibo64` when `CC` targets x86_64.
