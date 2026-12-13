@@ -550,17 +550,28 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwSt
 	return Handles_alloc(wibo_handles(), &obj->base.base, 0 /* TODO */, 0);
 }
 
+// Terminates the current thread with dwExitCode, running the DLL detach
+// notifications. Shared by ExitThread and the exit-unwind landing in
+// errhandlingapi.c, which must end the thread after its cleanups have run.
+// On the main thread pthread_exit ends the process (glibc runs the host
+// exit handlers); there is no ThreadObject to record the code on, so the
+// process exit code is 0. ExitThread on the main thread has always behaved
+// this way.
+_Noreturn void kernel32_exitThreadInternal(DWORD dwExitCode) {
+	ThreadObject *obj = g_currentThreadObject;
+	if (obj) {
+		pthread_mutex_lock(&obj->base.m);
+		obj->exitCode = dwExitCode;
+		pthread_mutex_unlock(&obj->base.m);
+		threadCleanup(obj);
+	}
+	pthread_exit(NULL);
+}
+
 _Noreturn void WINAPI ExitThread(DWORD dwExitCode) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("ExitThread(%u)\n", dwExitCode);
-	ThreadObject *obj = g_currentThreadObject;
-	pthread_mutex_lock(&obj->base.m);
-	obj->exitCode = dwExitCode;
-	pthread_mutex_unlock(&obj->base.m);
-	// Can't use pthread_cleanup_push/pop because it can't unwind the Windows stack
-	// So call the cleanup function directly before pthread_exit
-	threadCleanup(obj);
-	pthread_exit(NULL);
+	kernel32_exitThreadInternal(dwExitCode);
 }
 
 BOOL WINAPI GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode) {

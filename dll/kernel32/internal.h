@@ -353,6 +353,10 @@ void kernel32_landAt64(const WiboWin64Context *ctx);
 bool kernel32_longjmpUnwind64(uint64_t targetFrame);
 #endif
 
+// Terminates the current thread (exit-unwind landing). Implemented in
+// processthreadsapi.c next to ExitThread, whose body it shares.
+_Noreturn void kernel32_exitThreadInternal(DWORD dwExitCode);
+
 _Noreturn static inline void kernel32_exitInternal(DWORD exitCode) {
 	DEBUG_LOG("exitInternal(%u)\n", exitCode);
 	Handles_clear(wibo_handles());

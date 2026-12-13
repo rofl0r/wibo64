@@ -549,6 +549,10 @@ typedef struct {
 	EXCEPTION_RECORD *record;
 	WiboWin64Context *exCtx;
 	bool unwinding;
+	// True for an exit unwind (RtlUnwindEx with a NULL target): every frame
+	// unwinds to the end of the guest stack, then the thread terminates.
+	// targetFrame is 0 and never matches.
+	bool exitUnwind;
 	uint64_t targetFrame;
 	uint64_t targetIp;
 	uint64_t returnValue;
@@ -560,6 +564,9 @@ typedef enum {
 	GuestWalkContinueExecution,
 	GuestWalkUnwindRequested,
 	GuestWalkTargetReached,
+	// Exit unwind ran to the end of the guest stack. The caller terminates
+	// the thread instead of resuming.
+	GuestWalkExited,
 } GuestWalkResult;
 
 // Walks the stack outward from start and runs the language handler of each guest frame that has one. ContinueSearch
@@ -577,6 +584,10 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 				nextRec = nextRec->prev;
 			}
 			if (!nextRec) {
+				// An exit unwind ends at the outermost guest frame.
+				if (w->unwinding && w->exitUnwind) {
+					return GuestWalkExited;
+				}
 				return GuestWalkFailed;
 			}
 			WiboWin64Context callerCtx;
@@ -601,7 +612,8 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 			return GuestWalkFailed;
 		}
 		// Stacks grow down, so a frame above the target means the target was not on this walk.
-		if (w->unwinding && info.establisherFrame > w->targetFrame) {
+		// An exit unwind has no target, so no frame is ever above it.
+		if (w->unwinding && !w->exitUnwind && info.establisherFrame > w->targetFrame) {
 			return GuestWalkFailed;
 		}
 		uint32_t wanted = w->unwinding ? UNW_FLAG_UHANDLER : UNW_FLAG_EHANDLER;
@@ -645,7 +657,7 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 				}
 			}
 		}
-		if (w->unwinding && info.establisherFrame == w->targetFrame) {
+		if (w->unwinding && !w->exitUnwind && info.establisherFrame == w->targetFrame) {
 			w->landing = frameContext;
 			w->landing.Rip = w->targetIp;
 			w->landing.Rax = w->returnValue;
@@ -654,6 +666,9 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 		}
 		frame = caller;
 		isCaller = true;
+	}
+	if (w->unwinding && w->exitUnwind) {
+		return GuestWalkExited;
 	}
 	return GuestWalkFailed;
 }
@@ -664,6 +679,9 @@ static GuestWalkResult guestUnwindFrom(GuestWalk *w, const WiboContext64 *start,
 									   const GuestCallRecord *nextRec) {
 	w->unwinding = true;
 	w->record->ExceptionFlags |= EXCEPTION_UNWINDING;
+	if (w->exitUnwind) {
+		w->record->ExceptionFlags |= EXCEPTION_EXIT_UNWIND;
+	}
 	return guestWalk(w, start, startIsCaller, nextRec);
 }
 
@@ -886,13 +904,11 @@ static bool dispatchHostFault(void *uctx, EXCEPTION_RECORD *record) {
 }
 
 // RtlUnwindEx's unwind starts at the guest frame that called it, and the target is a frame established below the
-// caller's frame. A NULL record is valid and unwinds with a synthesized STATUS_UNWIND record. Exit unwinds (NULL
-// target frame) are not supported, and the process stops if the target is not on the walk.
+// caller's frame. A NULL record is valid and unwinds with a synthesized STATUS_UNWIND record. A NULL target frame
+// is an exit unwind: every frame unwinds to the end of the guest stack, then the thread terminates with
+// returnValue as its exit code. The process stops if the target is not on the walk.
 void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD *record, uint64_t returnValue) {
-	if (!targetFrame) {
-		fprintf(stderr, "wibo: exit unwinds (RtlUnwindEx with a NULL target frame) are not supported\n");
-		_exit(1);
-	}
+	const bool exitUnwind = targetFrame == 0;
 	EXCEPTION_RECORD unwindRecord;
 	if (!record) {
 		memset(&unwindRecord, 0, sizeof(unwindRecord));
@@ -911,21 +927,28 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	GuestWalk walk;
 	memset(&walk, 0, sizeof(walk));
 	walk.record = record;
+	walk.exitUnwind = exitUnwind;
 	walk.targetFrame = targetFrame;
 	walk.targetIp = targetIp;
 	walk.returnValue = returnValue;
 	const int uhDepth = t_uhDoneCount;
 	GuestWalkResult unwindResult = guestUnwindFrom(&walk, &start, true, rec->prev);
-	if (unwindResult != GuestWalkTargetReached && t_dispatchDepth > 0) {
+	if (unwindResult != GuestWalkTargetReached && unwindResult != GuestWalkExited && t_dispatchDepth > 0) {
 		// The caller is a handler invoked by an active dispatch. Its frame chain leads into host dispatch code,
 		// not the guest stack. Retry from the dispatch origin, which names the original guest frames.
 		t_uhDoneCount = uhDepth;
 		memset(&walk, 0, sizeof(walk));
 		walk.record = record;
+		walk.exitUnwind = exitUnwind;
 		walk.targetFrame = targetFrame;
 		walk.targetIp = targetIp;
 		walk.returnValue = returnValue;
 		unwindResult = guestUnwindFrom(&walk, &t_dispatchStart, t_dispatchStartIsCaller, t_dispatchNextRec);
+	}
+	if (unwindResult == GuestWalkExited) {
+		// Every guest frame has unwound. Terminate the thread; on the main
+		// thread this ends the process. The uhDone record dies with it.
+		kernel32_exitThreadInternal((DWORD)returnValue);
 	}
 	if (unwindResult == GuestWalkTargetReached) {
 		// The MS CRT unwinds with STATUS_UNWIND_CONSOLIDATE to run catch funclets. Its callback runs the catch
@@ -1203,8 +1226,10 @@ _Noreturn static void unwindFailed(const char *reason, uint64_t targetFrame) {
 }
 
 // RtlUnwindEx's unwind starts at the guest frame that called it, and the target is a frame established below that
-// caller. A NULL record is valid and unwinds with a synthesized STATUS_UNWIND record. Exit unwinds (NULL target frame)
-// are not supported. Every check runs before a handler does, so a failed check leaves no handler half-run.
+// caller. A NULL record is valid and unwinds with a synthesized STATUS_UNWIND record. A NULL target frame is an
+// exit unwind: every registration unwinds to the end of the chain, then the thread terminates with returnValue as
+// its exit code. No landing site is needed in that case. For a real target, every check runs before a handler
+// does, so a failed check leaves no handler half-run.
 //
 // The landing discards the host frames between the caller and the enclosing host-to-guest call, without running their
 // cleanup. A host lock held in that span stays held.
@@ -1214,10 +1239,7 @@ _Noreturn static void unwindFailed(const char *reason, uint64_t targetFrame) {
 static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targetIp, GuestUnwindHook hook,
 						void *hookArg, EXCEPTION_RECORD *record, uint64_t returnValue) {
 	TEB *teb = currentThreadTeb;
-	if (!targetFrame) {
-		fprintf(stderr, "wibo: exit unwinds (RtlUnwindEx with a NULL target frame) are not supported\n");
-		_exit(1);
-	}
+	const bool exitUnwind = targetFrame == 0;
 	if (g_unwinding) {
 		unwindFailed("nested RtlUnwindEx from an unwind handler is not supported", targetFrame);
 	}
@@ -1225,12 +1247,15 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 	if (!rec || !guestStackRange(teb, rec->guestSp, kRaiseSlotEsp)) {
 		unwindFailed("RtlUnwindEx called outside of a guest call", targetFrame);
 	}
-	if (!unwindChainValid(teb, (uintptr_t)targetFrame)) {
-		unwindFailed("the target is not on the exception chain", targetFrame);
-	}
 	UnwindSite site;
-	if (!findUnwindSite(teb, (uintptr_t)targetFrame, &site)) {
-		unwindFailed("the target's guest frame is not reachable by frame pointers", targetFrame);
+	memset(&site, 0, sizeof(site));
+	if (!exitUnwind) {
+		if (!unwindChainValid(teb, (uintptr_t)targetFrame)) {
+			unwindFailed("the target is not on the exception chain", targetFrame);
+		}
+		if (!findUnwindSite(teb, (uintptr_t)targetFrame, &site)) {
+			unwindFailed("the target's guest frame is not reachable by frame pointers", targetFrame);
+		}
 	}
 
 	EXCEPTION_RECORD unwindRecord;
@@ -1241,6 +1266,9 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 	}
 	EXCEPTION_RECORD unwinding = *record;
 	unwinding.ExceptionFlags |= EXCEPTION_UNWINDING;
+	if (exitUnwind) {
+		unwinding.ExceptionFlags |= EXCEPTION_EXIT_UNWIND;
+	}
 
 	uintptr_t g0 = rec->guestSp;
 	CONTEXT ctx;
@@ -1263,6 +1291,11 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 	g_unwinding = false;
 	if (!unwound) {
 		unwindFailed("a handler did not continue the search", targetFrame);
+	}
+	if (exitUnwind) {
+		// Every registration has unwound. Terminate the thread; on the main
+		// thread this ends the process.
+		kernel32_exitThreadInternal((DWORD)returnValue);
 	}
 
 	GuestLanding state;
