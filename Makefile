@@ -346,6 +346,13 @@ $(GENTRAMP): tools/gentramp.c | $(TOOLS_DIR)
 
 gentramp: $(GENTRAMP)
 
+GENDEF := $(TOOLS_DIR)/gendef
+
+$(GENDEF): tools/gendef.c | $(TOOLS_DIR)
+	$(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -o $@ $<
+
+gendef: $(GENDEF)
+
 
 $(VENDOR_DIR)/%.dll:
 	@mkdir -p $(@D)
@@ -512,6 +519,9 @@ test-bundle: $(addsuffix .test-bundle,$(RUNTIMES))
 fixtures: $(addsuffix .fixtures,$(RUNTIMES))
 %.fixtures: FORCE
 	@$(MAKE) --no-print-directory BUILD_VARIANT=$* fixtures
+
+gendef: FORCE
+	@$(MAKE) --no-print-directory BUILD_VARIANT=$(firstword $(RUNTIMES)) $@
 
 list-tests:
 	@$(MAKE) --no-print-directory BUILD_VARIANT=$(firstword $(RUNTIMES)) $@
