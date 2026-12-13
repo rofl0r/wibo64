@@ -162,3 +162,34 @@ Always run a new fixture under `wine` first to establish expected behaviour:
 - Tabs, lines under 120 columns, and the naming rules in `AGENTS.md`.
 - Only comment code that needs clarification.
 - Test fixtures must self-assert through `test_assert.h`.
+
+## Session update (2026-12-13, PellesC 8 + MSVC 7)
+
+Done on `translate-to-c`, all verified under Wine first:
+
+- PellesC 8.00 Win32 non-GUI tools run under `wibo32` and match Wine
+  no-argument output byte for byte, except `porc` (GetACP prints 28591
+  here, 1252 under Wine; pre-existing choice). GUI-subsystem tools
+  (`poide`, `poviewp`, `poreg`) are excluded. `pocc`+`polink` compile,
+  link and run `hello.c` and an SEH `__finally` fixture (output matches
+  Wine). Fixes: partial-copy semantics in `WideCharToMultiByte`/
+  `MultiByteToWideChar`, FormatMessage variadic slot width and narrow
+  inserts for the A variant, guest-heap allocation for
+  `ALLOCATE_BUFFER`, loader decorated-import lookup for external DLLs,
+  real times/index in `GetFileInformationByHandle`, `CopyFileA/W`,
+  `CharToOemA`/`OemToCharA`, `SetFileApisToOEM`, `SetConsoleTitleA/W`,
+  `UnhandledExceptionFilter` with no filter, SEC bits on
+  `CreateFileMapping`, safe resource logging and fault address.
+- MSVC 7.1 (`msvc7.0.tar.gz` from the decomp.me msvcwin9x release, same
+  source as MSVC 6) runs under the default `wibo32` build. `msvcr70`
+  and `msvcr71` alias the shared `msvcrt` implementation (registered
+  after the embedded Wine stub, so Wine-DLL builds keep Wine's PE).
+  Wide printf/IO, MBCS bounded helpers, wide path helpers and
+  `_setjmp3`/`longjmp` (PE32) were added as the tools import them.
+  `test/msvc/run.sh` passes all 7 fixtures with both MSVC 6 and
+  MSVC 7.1; `make test` and `make wibo64.test` pass.
+
+Open: `longjmp` does not run unwind handlers for skipped frames and
+aborts for 64-bit guests. Wine-DLL builds still lack a `Lib/` in the
+MSVC 7 tarball; `run.sh` uses generated `.def` libraries plus the
+MSVC 6 `Include` for `windows.h`, as before.
