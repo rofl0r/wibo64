@@ -129,6 +129,10 @@ Landing paths:
   is not restored.
 - Nested unwinds, exit unwinds and non-`ContinueSearch` handler results are
   fatal.
+- `longjmp` (`msvcrt_longjmp`) lands directly on the `_setjmp3` register
+  state through `kernel32_landAt`. It does not run unwind handlers for the
+  skipped frames. The capture reads the innermost thunk link slots, so it
+  only works when setjmp and longjmp run at the same host-call depth.
 
 ### MSVC structured exceptions (`_except_handler3`, PE32)
 
