@@ -203,9 +203,11 @@ Limits:
   `__finally` scopes run. The landing stays `EXCEPTION_CONTINUE_EXECUTION`,
   because hardware faults arrive on a signal handler and cannot longjmp
   from there.
-- `RaiseException` only honours a redirected context if it is unchanged
-  (`resumeRaisedException`). A filter that changes the context on a
-  `RaiseException` record cannot resume there.
+- `RaiseException` honours a redirected context: a handler that changes
+  the context and returns continue execution lands at the edited context,
+  discarding the Raise host frame (`resumeRaisedException`). The landing
+  esp is one slot below the captured frame esp when the handler left it
+  alone, exposing the return address the trampoline consumes.
 - Only 32-bit guests use this path. `eh3Handler` and its FRAME call sites
   in `dll/msvcrt.c` sit under `#if !defined(WIBO_GUEST64)`, so the FRAME
   thunks in `tools/gentramp.c` (`emitThunk64`) are generated but never
@@ -436,8 +438,8 @@ the tail). Dispatch runs the vectored exception handlers before the SEH
 search on both fault and raise paths. `EXCEPTION_CONTINUE_EXECUTION`
 resumes with the edited context unless a continue handler continues the
 search. Continue handlers also run after an SEH continue on the raise
-path. On the raise path a changed context still cannot resume (the
-RaiseException host frame would have to be discarded), as before.
+path. A changed context on the raise path lands at the edited context,
+discarding the Raise host frame.
 Wine does not invoke continue handlers on the fault-continue path in
 the fixtures; wibo does. See `test/test_veh.c` and
 `test/test_veh64.c`.
