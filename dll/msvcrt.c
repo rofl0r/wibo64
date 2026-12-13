@@ -3245,13 +3245,495 @@ void WINAPI msvcrt__CxxThrowException(void *object, void *throwInfo) {
 #endif
 }
 
+// Minimal MSVC demangler subset. See msvcrt.c __unDName wrapper for fallback.
+typedef struct {
+	const char *p;
+	char nameBuf[10][128];
+	int nameCount;
+	bool failed;
+} DemangleState;
+
+static void demAppend(char *dst, size_t cap, const char *s) {
+	size_t len = strlen(dst);
+	size_t n = strlen(s);
+	if (len + n + 1 > cap) {
+		return;
+	}
+	memcpy(dst + len, s, n + 1);
+}
+
+static bool demParseName(DemangleState *st, char *dst, size_t cap) {
+	char c = *st->p;
+	if (c >= '0' && c <= '9') {
+		int idx = c - '0';
+		st->p++;
+		if (idx >= st->nameCount) {
+			st->failed = true;
+			return false;
+		}
+		snprintf(dst, cap, "%s", st->nameBuf[idx]);
+		return true;
+	}
+	if (!c || c == '@' || c == '?') {
+		st->failed = true;
+		return false;
+	}
+	size_t n = 0;
+	while (*st->p && *st->p != '@') {
+		if (n + 1 >= cap) {
+			st->failed = true;
+			return false;
+		}
+		dst[n++] = *st->p++;
+	}
+	dst[n] = 0;
+	if (n == 0) {
+		st->failed = true;
+		return false;
+	}
+	if (st->nameCount < 10) {
+		snprintf(st->nameBuf[st->nameCount], sizeof st->nameBuf[0], "%s", dst);
+		st->nameCount++;
+	}
+	return true;
+}
+
+static bool demType(DemangleState *st, char *dst, size_t dstCap);
+
+static char demNext(DemangleState *st) {
+	char c = *st->p;
+	if (!c) {
+		st->failed = true;
+		return 0;
+	}
+	st->p++;
+	return c;
+}
+
+static const char *demBasicType(char c) {
+	switch (c) {
+	case 'X':
+		return "void";
+	case 'D':
+		return "char";
+	case 'E':
+		return "unsigned char";
+	case 'F':
+		return "short";
+	case 'G':
+		return "unsigned short";
+	case 'H':
+		return "int";
+	case 'I':
+		return "unsigned int";
+	case 'J':
+		return "long";
+	case 'K':
+		return "unsigned long";
+	case 'M':
+		return "float";
+	case 'N':
+		return "double";
+	case 'O':
+		return "long double";
+	case 'C':
+		return "signed char";
+	case '_':
+		return NULL;
+	default:
+		return NULL;
+	}
+}
+
+static bool demQualName(DemangleState *st, char *dst, size_t cap) {
+	// Parses name@scope@@ (scope may be empty). Writes innermost-first qualified text? MS order is name@scope: demangled "scope::name".
+	char first[128];
+	if (!demParseName(st, first, sizeof first)) {
+		return false;
+	}
+	if (*st->p != '@') {
+		st->failed = true;
+		return false;
+	}
+	st->p++;
+	dst[0] = 0;
+	// Collect scopes.
+	char scopes[8][128];
+	int scopeCount = 0;
+	while (*st->p != '@') {
+		if (!*st->p || scopeCount >= 8 || !demParseName(st, scopes[scopeCount], sizeof scopes[0])) {
+			st->failed = true;
+			return false;
+		}
+		scopeCount++;
+		if (*st->p != '@') {
+			st->failed = true;
+			return false;
+		}
+		st->p++;
+	}
+	st->p++;
+	for (int i = scopeCount - 1; i >= 0; i--) {
+		demAppend(dst, cap, scopes[i]);
+		demAppend(dst, cap, "::");
+	}
+	demAppend(dst, cap, first);
+	return !st->failed;
+}
+
+static bool demType(DemangleState *st, char *dst, size_t dstCap) {
+	char c = *st->p;
+	if (!c) {
+		st->failed = true;
+		return false;
+	}
+	if (c >= '1' && c <= '9') {
+		// Back reference handled by caller for params; here treat digit as cached type index from name table is wrong domain. Fail.
+		st->failed = true;
+		return false;
+	}
+	st->p++;
+	const char *basic = demBasicType(c);
+	if (basic) {
+		snprintf(dst, dstCap, "%s", basic);
+		return true;
+	}
+	if (c == '_') {
+		char c2 = demNext(st);
+		const char *t = NULL;
+		switch (c2) {
+		case 'N':
+			t = "bool";
+			break;
+		case 'J':
+			t = "__int64";
+			break;
+		case 'K':
+			t = "unsigned __int64";
+			break;
+		case 'W':
+			t = "wchar_t";
+			break;
+		case 'U':
+			t = "unsigned";
+			break;
+		default:
+			st->failed = true;
+			return false;
+		}
+		snprintf(dst, dstCap, "%s", t);
+		return true;
+	}
+	if (c == 'P' || c == 'Q' || c == 'R' || c == 'S') {
+		// Pointer: cv char encodes pointee const/volatile: A=none B=const C=volatile D=const volatile (for Pointee). Then pointee type.
+		// Q/R/S encode pointer's own cv in some encodings; treat first cv char uniformly.
+		char cv = demNext(st);
+		char inner[256];
+		if (!demType(st, inner, sizeof inner)) {
+			return false;
+		}
+		const char *cvText = cv == 'B' ? " const" : cv == 'C' ? " volatile" : cv == 'D' ? " const volatile" : "";
+		if (cv != 'A' && cv != 'B' && cv != 'C' && cv != 'D') {
+			st->failed = true;
+			return false;
+		}
+		// 64-bit pointers carry __ptr64 in MSVC7 x86 output for P (PEBD pattern: P E B D)
+		if (cv == 'E') {
+			// __ptr64 form: next char is pointee cv.
+			char cv2 = demNext(st);
+			const char *cvText2 = cv2 == 'B' ? " const" : cv2 == 'C' ? " volatile" : cv2 == 'D' ? " const volatile" : "";
+			snprintf(dst, dstCap, "%s%s * __ptr64", inner, cvText2);
+			return !st->failed;
+		}
+		snprintf(dst, dstCap, "%s%s *", inner, cvText);
+		if (c == 'Q') {
+			demAppend(dst, dstCap, " const");
+		}
+		return !st->failed;
+	}
+	if (c == 'A' || c == 'B') {
+		// Reference: A=&, B=const&
+		char inner[256];
+		if (!demType(st, inner, sizeof inner)) {
+			return false;
+		}
+		snprintf(dst, dstCap, "%s%s %s", inner, c == 'B' ? " const" : "", "&");
+		return true;
+	}
+	if (c == 'U' || c == 'V' || c == 'W' || c == 'T') {
+		const char *kw = c == 'U' ? "struct " : c == 'V' ? "class " : c == 'W' ? "union " : "union ";
+		char qual[256];
+		if (!demQualName(st, qual, sizeof qual)) {
+			return false;
+		}
+		snprintf(dst, dstCap, "%s%s", kw, qual);
+		return true;
+	}
+	if (c == 'Y') {
+		// Array or enum in some contexts; unsupported.
+		st->failed = true;
+		return false;
+	}
+	st->failed = true;
+	return false;
+}
+
+static const char *demCallingConv(char c) {
+	switch (c) {
+	case 'A':
+		return "__cdecl";
+	case 'B':
+		return "__cdecl";
+	case 'C':
+		return "__pascal";
+	case 'E':
+		return "__thiscall";
+	case 'G':
+		return "__stdcall";
+	case 'I':
+		return "__fastcall";
+	default:
+		return NULL;
+	}
+}
+
+static bool demangleSymbol(const char *mangled, char *out, size_t cap) {
+	DemangleState st = {0};
+	st.p = mangled;
+	out[0] = 0;
+	if (st.p[0] != '?') {
+		return false;
+	}
+	st.p++;
+	bool isCtor = false;
+	bool isDtor = false;
+	bool isVftable = false;
+	bool isOperatorNew = false;
+	char name[256];
+	name[0] = 0;
+	if (st.p[0] == '?') {
+		st.p++;
+		char code = demNext(&st);
+		if (code == '0' || code == '1') {
+			isCtor = code == '0';
+			isDtor = code == '1';
+			if (!demQualName(&st, name, sizeof name)) {
+				return false;
+			}
+		} else if (code == '2') {
+			isOperatorNew = true;
+			snprintf(name, sizeof name, "operator new");
+			if (st.p[0] != '@') {
+				return false;
+			}
+			st.p++;
+		} else if (code == '_') {
+			char c2 = demNext(&st);
+			if (c2 == '7') {
+				isVftable = true;
+				char qual[256];
+				if (!demQualName(&st, qual, sizeof qual)) {
+					return false;
+				}
+				snprintf(out, cap, "const %s::`vftable'", qual);
+				return true;
+			}
+			return false;
+		} else {
+			return false;
+		}
+	} else {
+		if (!demQualName(&st, name, sizeof name)) {
+			return false;
+		}
+	}
+	if (isVftable) {
+		return true;
+	}
+	// Data?
+	char first = *st.p;
+	if (first >= '0' && first <= '4') {
+		st.p++;
+		int storage = first - '0';
+		if (isCtor || isDtor || isOperatorNew) {
+			return false;
+		}
+		char type[256];
+		if (!demType(&st, type, sizeof type)) {
+			return false;
+		}
+		// Optional cv suffix char for data (A/B/C/D): B=const.
+		bool isConst = false;
+		if (*st.p == 'A' || *st.p == 'B' || *st.p == 'C' || *st.p == 'D') {
+			isConst = *st.p == 'B' || *st.p == 'D';
+			st.p++;
+		}
+		if (*st.p) {
+			return false;
+		}
+		const char *access = storage == 0 ? "private: " : storage == 1 ? "protected: " : storage == 2 ? "public: " : "";
+		const char *statik = storage <= 2 ? "static " : "";
+		snprintf(out, cap, "%s%s%s %s%s", access, statik, type, isConst ? "const " : "", name);
+		if (isConst) {
+			// Wine form is "int const y": type then const then name. Rebuild.
+			snprintf(out, cap, "%s%s%s const %s", access, statik, type, name);
+		}
+		return true;
+	}
+	// Function.
+	bool isVirtual = false;
+	bool isStatic = false;
+	const char *access = NULL;
+	bool isMember = true;
+	char thisQual = 0;
+	if (first == 'Y') {
+		st.p++;
+		isMember = false;
+	} else if ((first >= 'A' && first <= 'X')) {
+		st.p++;
+		int group = (first - 'A') / 4;
+		int variant = (first - 'A') % 4;
+		access = group == 0 ? "private" : group == 1 ? "protected" : group == 2 ? "public" : "public";
+		if (group == 3) {
+			// M-P protected virtual block starts at M (offset 12 -> group 3 in /4 is wrong for M-P/Q-X split).
+			access = "protected";
+		}
+		if (first >= 'Q') {
+			access = "public";
+		}
+		isVirtual = first >= 'E' && ((first - 'A') % 8) >= 4;
+		isStatic = variant == 1;
+		if (isStatic) {
+			thisQual = 0;
+		} else {
+			thisQual = demNext(&st);
+		}
+	} else {
+		return false;
+	}
+	char convChar = demNext(&st);
+	const char *conv = demCallingConv(convChar);
+	if (!conv) {
+		return false;
+	}
+	char retType[256] = "";
+	if (isCtor || isDtor) {
+		if (*st.p != '@') {
+			return false;
+		}
+		st.p++;
+	} else {
+		if (!demType(&st, retType, sizeof retType)) {
+			return false;
+		}
+	}
+	// Params until Z.
+	char params[1024] = "";
+	char paramTypes[10][256];
+	int paramCount = 0;
+	bool firstParam = true;
+	if (*st.p == 'X') {
+		st.p++;
+		demAppend(params, sizeof params, "void");
+	} else {
+		while (*st.p && *st.p != 'Z') {
+			if (*st.p == '@') {
+				st.p++;
+				break;
+			}
+			char ptype[256];
+			if (*st.p >= '0' && *st.p <= '9') {
+				int idx = *st.p - '0';
+				st.p++;
+				if (idx >= paramCount) {
+					st.failed = true;
+					break;
+				}
+				snprintf(ptype, sizeof ptype, "%s", paramTypes[idx]);
+			} else {
+				if (!demType(&st, ptype, sizeof ptype)) {
+					break;
+				}
+				if (paramCount < 10) {
+					snprintf(paramTypes[paramCount], sizeof paramTypes[0], "%s", ptype);
+					paramCount++;
+				}
+			}
+			if (!firstParam) {
+				demAppend(params, sizeof params, ",");
+			}
+			demAppend(params, sizeof params, ptype);
+			firstParam = false;
+		}
+	}
+	if (st.failed || *st.p != 'Z') {
+		return false;
+	}
+	st.p++;
+	if (*st.p) {
+		return false;
+	}
+	char qualName[512];
+	snprintf(qualName, sizeof qualName, "%s", name);
+	if (isCtor || isDtor) {
+		// name already qualified "scope"; append ::scope or ::~scope.
+		const char *lastSep = qualName;
+		for (const char *q = qualName; *q; q++) {
+			if (q[0] == ':' && q[1] == ':') {
+				lastSep = q + 2;
+			}
+		}
+		char full[512];
+		snprintf(full, sizeof full, "%s::%s%s", qualName, isDtor ? "~" : "", lastSep);
+		snprintf(qualName, sizeof qualName, "%s", full);
+	}
+	const char *thisText = "";
+	if (isMember && !isStatic && thisQual == 'B') {
+		thisText = "const ";
+	}
+	snprintf(out, cap, "%s%s%s%s %s %s(%s)%s", access && isMember ? access : "", access && isMember ? ": " : "",
+			 isStatic ? "static " : "", isVirtual ? "virtual " : "", retType, conv, qualName, params);
+	// Rebuild cleanly to avoid stray spaces when parts absent.
+	char rebuilt[1024] = "";
+	if (access && isMember) {
+		demAppend(rebuilt, sizeof rebuilt, access);
+		demAppend(rebuilt, sizeof rebuilt, ": ");
+	}
+	if (isStatic) {
+		demAppend(rebuilt, sizeof rebuilt, "static ");
+	}
+	if (isVirtual) {
+		demAppend(rebuilt, sizeof rebuilt, "virtual ");
+	}
+	if (retType[0]) {
+		demAppend(rebuilt, sizeof rebuilt, retType);
+		demAppend(rebuilt, sizeof rebuilt, " ");
+	}
+	demAppend(rebuilt, sizeof rebuilt, conv);
+	demAppend(rebuilt, sizeof rebuilt, " ");
+	demAppend(rebuilt, sizeof rebuilt, qualName);
+	demAppend(rebuilt, sizeof rebuilt, "(");
+	demAppend(rebuilt, sizeof rebuilt, params);
+	demAppend(rebuilt, sizeof rebuilt, ")");
+	demAppend(rebuilt, sizeof rebuilt, thisText);
+	snprintf(out, cap, "%s", rebuilt);
+	return true;
+}
+
 char *CDECL msvcrt___unDName(char *outputString, const char *name, int maxStringLength, void *pAlloc, void *pFree,
 							 unsigned short flags) {
 	HOST_CONTEXT_GUARD();
 	(void)pAlloc;
 	(void)pFree;
+	// Flags only toggle access/return pieces in Wine's forwarding. The complete
+	// form matches undname.exe output and type_info::name callers.
 	(void)flags;
-	size_t len = strlen(name);
+	char demangled[1024];
+	const char *result = name;
+	if (name && demangleSymbol(name, demangled, sizeof demangled)) {
+		result = demangled;
+	}
+	size_t len = strlen(result);
 	if (!outputString) {
 		outputString = msvcrt_malloc(len + 1);
 		if (!outputString) {
@@ -3266,7 +3748,7 @@ char *CDECL msvcrt___unDName(char *outputString, const char *name, int maxString
 	if (len > copy) {
 		len = copy;
 	}
-	memcpy(outputString, name, len);
+	memcpy(outputString, result, len);
 	outputString[len] = '\0';
 	return outputString;
 }
@@ -5176,8 +5658,9 @@ int CDECL msvcrt___wgetmainargs(int *argc, LPWSTR **argv, LPWSTR *env, int useGl
 	return 0;
 }
 
-char *CDECL msvcrt___unDNameEx(char *output, const char *name, int maxLen, void *alloc, void *freeFn,
+char *CDECL msvcrt___unDNameEx(char *output, const char *name, int maxLen, void *alloc, void *freeFn, void *unknown,
 							   unsigned short flags) {
+	(void)unknown;
 	return msvcrt___unDName(output, name, maxLen, alloc, freeFn, flags);
 }
 

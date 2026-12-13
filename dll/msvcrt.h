@@ -215,7 +215,7 @@ int CDECL msvcrt_iswascii(int ch);
 int CDECL msvcrt_iswctype(int ch, int desc);
 void CDECL msvcrt__c_exit(void);
 void CDECL msvcrt__seh_longjmp_unwind(void *context, void *coef);
-char *CDECL msvcrt___unDNameEx(char *output, const char *name, int maxLen, void *alloc, void *freeFn, unsigned short flags);
+char *CDECL msvcrt___unDNameEx(char *output, const char *name, int maxLen, void *alloc, void *freeFn, void *unknown, unsigned short flags);
 void CDECL msvcrt__ftime(void *tb);
 LPSTR CDECL msvcrt__strdate(LPSTR buf);
 LPSTR CDECL msvcrt__strtime(LPSTR buf);
