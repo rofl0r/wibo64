@@ -334,7 +334,7 @@ __attribute__((no_stack_protector)) static bool resumeRaisedException(EXCEPTION_
 	if (ctx.Esp == original.Esp) {
 		ctx.Esp -= 4;
 	}
-	kernel32_landAt(ctx.Esp, ctx.Ebp, ctx.Eip, ctx.Eax);
+	kernel32_landAtEflags(ctx.Esp, ctx.Ebp, ctx.Eip, ctx.Eax, ctx.EFlags);
 	return false;
 }
 #endif
@@ -468,7 +468,12 @@ __attribute__((no_stack_protector)) static TEB *restoreHostSegmentsForGuestFault
 // general registers, r8 eip, r9 esp, r11 fs selector, r12 gs selector, and rflags the guest's EFLAGS. Nothing is read
 // from memory, so the context does not depend on a stack frame surviving sigreturn. A null selector is not loaded,
 // because that would clear the fs base that resumeGuestFault set. The far return switches to the 32-bit code segment
-// (0x23) and sets the guest's esp last.
+// (0x23) and sets the guest's esp last. The wiboLandGuest32 path passes
+// EFlags in r13; when nonzero, selectors load first, then this stub far-
+// returns to a 32-bit trampoline that switches esp, popfls the pushed
+// flags, and jumps to the landing eip (in ebp at trampoline entry). The
+// sigreturn path zeroes r13 (resumeGuestFault), so it skips the trampoline:
+// its rflags already carry EFlags.
 __asm__(".text\n"
 		".globl wiboResumeGuest32\n"
 		".type wiboResumeGuest32, @function\n"
@@ -482,6 +487,17 @@ __asm__(".text\n"
 		"\tjz 2f\n"
 		"\tmov gs, r12w\n"
 		"2:\n"
+		"\ttest r13d, r13d\n"
+		"\tjz 4f\n"
+		"\tmov rsp, r9\n"
+		"\tsub rsp, 8\n"
+		"\tmov dword ptr [rsp], r13d\n"
+		"\tmov dword ptr [rsp+4], r8d\n"
+		"\tpush 0x23\n"
+		"\tlea rax, wiboEflagsTramp32[rip]\n"
+		"\tpush rax\n"
+		"\tretfq\n"
+		"4:\n"
 		"\tmov rsp, r9\n"
 		"\tpush 0x23\n"
 		"\tpush r8\n"
@@ -490,6 +506,21 @@ __asm__(".text\n"
 		".size wiboResumeGuest32, .-wiboResumeGuest32\n"
 		".previous\n");
 extern char wiboResumeGuest32[];
+
+// 32-bit trampoline for the EFlags landing. Entered in compatibility mode
+// with esp = guest esp - 8, the flags to apply at [esp] and the landing
+// eip at [esp+4]. The stub switched rsp to the guest stack and stored both
+// below it before the far return, so this runs entirely on guest stack
+// state: popfl consumes the flags slot, then jmp *(esp) reaches the
+// landing with esp exact. Encoding: popfl (9d); jmp *(%esp) (ff 24 24).
+__asm__(".text\n"
+		".globl wiboEflagsTramp32\n"
+		".type wiboEflagsTramp32, @function\n"
+		"wiboEflagsTramp32:\n"
+		".byte 0x9d, 0xff, 0x24, 0x24\n"
+		".size wiboEflagsTramp32, .-wiboEflagsTramp32\n"
+		".previous\n");
+extern char wiboEflagsTramp32[];
 #endif
 
 // Resumes the guest at the context a handler left behind. Returns false if no handler continued execution. The TEB
@@ -552,6 +583,9 @@ __attribute__((no_stack_protector)) static bool resumeGuestFault(TEB *teb, Guest
 	g[REG_R9] = ctx.Esp;
 	g[REG_R11] = guestFs;
 	g[REG_R12] = guestGs;
+	// Zero so wiboResumeGuest32 skips its EFlags trampoline: the sigreturn
+	// rflags above already carry ctx.EFlags.
+	g[REG_R13] = 0;
 #endif
 	return true;
 }
@@ -1215,6 +1249,25 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	_exit(1);
 }
 
+void kernel32_landAtEflags(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax, uint32_t eflags) {
+	(void)esp;
+	(void)ebp;
+	(void)eip;
+	(void)eax;
+	(void)eflags;
+	fprintf(stderr, "wibo: longjmp is not supported on this host\n");
+	_exit(1);
+}
+
+void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax) {
+	(void)esp;
+	(void)ebp;
+	(void)eip;
+	(void)eax;
+	fprintf(stderr, "wibo: longjmp is not supported on this host\n");
+	_exit(1);
+}
+
 void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_RECORD *record, GuestUnwindHook hook,
 						   void *hookArg) {
 	(void)landingEsp;
@@ -1285,6 +1338,12 @@ _Static_assert(sizeof(GuestLink) == 24, "GuestLink must match the i386 emitThunk
 #endif
 
 // Register state applied by the landing asm below. Offsets are fixed by that asm.
+// eflags is applied with popfl before the jump; 0 leaves flags untouched
+// except for the popfl restore of the saved value, so callers that do not
+// set it must still pass the flags the guest should resume with. The
+// unwind and longjmp landings pass 0x202 (IF set, IOPL 0), matching the
+// Win64 landing. The redirected-raise landing passes the handler's edited
+// EFlags.
 typedef struct {
 	uint32_t eip;
 	uint32_t esp;
@@ -1295,12 +1354,17 @@ typedef struct {
 	uint32_t edi;
 	uint16_t fs;
 	uint16_t gs;
+	uint32_t eflags;
 } GuestLanding;
-_Static_assert(sizeof(GuestLanding) == 32 && offsetof(GuestLanding, fs) == 28 && offsetof(GuestLanding, gs) == 30,
+_Static_assert(sizeof(GuestLanding) == 36 && offsetof(GuestLanding, fs) == 28 && offsetof(GuestLanding, gs) == 30 &&
+				   offsetof(GuestLanding, eflags) == 32,
 			   "GuestLanding layout is fixed by the landing asm");
 
 #if defined(__i386__)
 // Resumes guest code with the state in *landing. The selectors must already be the guest's in TEB.
+// The flags slot is staged below the guest esp, then esp switches and
+// popfl consumes it, leaving esp exact. popfl is not used on the host
+// stack before the switch.
 __asm__(".text\n"
 		".globl wiboLandGuest\n"
 		".type wiboLandGuest, @function\n"
@@ -1309,17 +1373,33 @@ __asm__(".text\n"
 		"\tmovw 28(%ecx), %fs\n"
 		"\tmovw 30(%ecx), %gs\n"
 		"\tmovl 8(%ecx), %ebp\n"
+		"\tmovl 4(%ecx), %esp\n"
+		"\tsubl $4, %esp\n"
+		"\tmovl 32(%ecx), (%esp)\n"
 		"\tmovl 12(%ecx), %eax\n"
 		"\tmovl 16(%ecx), %ebx\n"
 		"\tmovl 20(%ecx), %esi\n"
 		"\tmovl 24(%ecx), %edi\n"
-		"\tmovl 4(%ecx), %esp\n"
+		"\tpopfl\n"
 		"\tjmp *(%ecx)\n"
 		".size wiboLandGuest, .-wiboLandGuest\n"
 		".previous\n");
 extern void wiboLandGuest(const GuestLanding *landing) __attribute__((noreturn));
 #elif defined(__x86_64__)
 // The 32-bit resume stub takes eip in r8, esp in r9, the selectors in r11 and r12, and the rest in the GPRs.
+// EFlags travel in r13 to wiboResumeGuest32, which hands them to the
+// 32-bit trampoline below. The trampoline runs in 32-bit mode on the guest
+// stack: it popfls the pushed flags and jumps to the landing eip, which
+// wiboResumeGuest32 left in ebp. The far return to the trampoline carries
+// the live host stack pointer in r9 via the normal path... no: r9 holds
+// the guest esp per the stub contract. The trampoline switches esp from
+// r9 itself. Order in wiboResumeGuest32's trampoline branch: selectors are
+// NOT loaded there (they are loaded on the 3: path); the trampoline loads
+// fs/gs from the values wiboLandGuest32 left in r11/r12 by reading them
+// back out of the landing struct is impossible in 32-bit code. So
+// wiboLandGuest32 loads fs/gs itself before jumping, and the trampoline
+// branch in wiboResumeGuest32 runs after those loads. Restructure: the
+// trampoline test moves below the selector loads.
 __asm__(".text\n"
 		".globl wiboLandGuest32\n"
 		".type wiboLandGuest32, @function\n"
@@ -1330,6 +1410,7 @@ __asm__(".text\n"
 		"\tmov r9d, dword ptr [r10+4]\n"
 		"\tmovzx r11d, word ptr [r10+28]\n"
 		"\tmovzx r12d, word ptr [r10+30]\n"
+		"\tmov r13d, dword ptr [r10+32]\n"
 		"\tmov ebp, dword ptr [r10+8]\n"
 		"\tmov eax, dword ptr [r10+12]\n"
 		"\tmov ebx, dword ptr [r10+16]\n"
@@ -1546,6 +1627,7 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 
 	GuestLanding state;
 	memset(&state, 0, sizeof(state));
+	state.eflags = 0x202;
 	state.eip = hook ? hook(hookArg) : (uint32_t)targetIp;
 	state.esp = landingEsp;
 	state.ebp = (uint32_t)site.ebp;
@@ -1619,11 +1701,12 @@ __attribute__((no_stack_protector)) static const GuestLink *linkForGuestEsp(cons
 
 // Resumes guest code at an exact register state, discarding host frames to the
 // link that owns the landing esp.
-void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax) {
+void kernel32_landAtEflags(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax, uint32_t eflags) {
 	TEB *teb = currentThreadTeb;
 	const GuestLink *link = linkForGuestEsp(teb->GuestCallFrame, esp);
 	GuestLanding state;
 	memset(&state, 0, sizeof(state));
+	state.eflags = eflags;
 	state.eip = eip;
 	state.esp = esp;
 	state.ebp = ebp;
@@ -1647,6 +1730,10 @@ void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax) {
 	}
 	wiboLandGuest32(&state);
 #endif
+}
+
+void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax) {
+	kernel32_landAtEflags(esp, ebp, eip, eax, 0x202);
 }
 
 void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_RECORD *record, GuestUnwindHook hook,

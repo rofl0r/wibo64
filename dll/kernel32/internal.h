@@ -334,6 +334,7 @@ void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame);
 void kernel32_guestCallerRegs(uint32_t *ebx, uint32_t *esi, uint32_t *edi, uint32_t *ebp, uint32_t *eip,
 							  uint32_t *esp, uint32_t argBytes);
 // Resumes guest code at an exact register state for longjmp.
+void kernel32_landAtEflags(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax, uint32_t eflags);
 void kernel32_landAt(uint32_t esp, uint32_t ebp, uint32_t eip, uint32_t eax);
 // Runs the unwind pass over the registrations strictly between the chain head
 // and targetRegistration, leaving ExceptionList at targetRegistration. Used by
