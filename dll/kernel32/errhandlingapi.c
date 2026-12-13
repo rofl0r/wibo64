@@ -767,13 +767,17 @@ static bool resumeRaisedException64(EXCEPTION_RECORD *record) {
 }
 
 // Runs the top-level filter for a Win64 fault that no frame handled. The filter gets the fault context.
-// EXCEPTION_CONTINUE_EXECUTION resumes there. Any other result exits with the exception code low byte.
-__attribute__((no_stack_protector)) static _Noreturn void runTopLevelFilter64(EXCEPTION_RECORD *record,
-																			 WiboWin64Context *exCtx) {
+// EXCEPTION_CONTINUE_EXECUTION returns true so the caller resumes there. Any other result, including
+// EXCEPTION_CONTINUE_SEARCH, terminates the thread and exits with the exception code low byte. Wine
+// repeats the fault and filter for CONTINUE_SEARCH and CONTINUE_EXECUTION when the fault persists.
+__attribute__((no_stack_protector)) static bool runTopLevelFilter64(EXCEPTION_RECORD *record,
+																	 WiboWin64Context *exCtx) {
 	if (g_topLevelExceptionFilter) {
 		EXCEPTION_POINTERS pointers = {toGuestPtr(record), toGuestPtr(exCtx)};
 		LONG result = call_LPTOP_LEVEL_EXCEPTION_FILTER(g_topLevelExceptionFilter, &pointers);
-		(void)result;
+		if (result == EXCEPTION_CONTINUE_EXECUTION) {
+			return true;
+		}
 	}
 	// The filter may have buffered stdout output. _exit skips the flush.
 	fflush(stdout);
@@ -819,8 +823,10 @@ static bool dispatchHostFault(void *uctx, EXCEPTION_RECORD *record) {
 	default:
 		break;
 	}
-	if (g_topLevelExceptionFilter) {
-		runTopLevelFilter64(record, &exCtx);
+	if (g_topLevelExceptionFilter && runTopLevelFilter64(record, &exCtx)) {
+		contextToUcontext(&exCtx, uc);
+		dropAbandonedGuestCallRecords(exCtx.Rsp);
+		return true;
 	}
 	return false;
 }
