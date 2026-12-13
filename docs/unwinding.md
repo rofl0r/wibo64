@@ -372,7 +372,13 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
   restored on resume and on unwind landings. Contexts built from call
   records capture them best-effort at dispatch time; host code between the
   guest call and the capture may have clobbered volatile registers. See
-  `test/test_xmm64.c`.
+  `test/test_xmm64.c`. The 32-bit fault path (`resumeGuestFault`) captures
+  the same FXSAVE image into `ExtendedRegisters` and translates it into
+  `FloatSave` (FSAVE layout, ST(0) packed at +32, tags converted through
+  the status-word top field); a continuing handler's edits through either
+  view are written back to the signal frame. The FSAVE tag/status DWORD
+  fields and the ST(0) offset in `FloatSave` differ from Wine's layout;
+  see `test/test_xmm32.c`.
 - MSVC C++ rethrow through an inner `try` whose `catch` does not match
   (`testMismatchThroughInnerTry`) and nested rethrow
   (`testNestedRethrow`) pass under wibo64 with MSVC 14.29 `/MT`

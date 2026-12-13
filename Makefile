@@ -368,13 +368,14 @@ FIXTURE_NAMES := test_external_dll test_dll_attach_failure test_thread_notificat
 	test_sync_ex test_wait_on_address test_env_strings test_msvcrt_printf test_msvcrt_stdio \
 	test_unhandled_exception test_msvcrt_mem test_dbghelp test_msvcrt_errno_locale test_msvcrt_putenv test_msvcrt_getenv_s test_msvcrt_putenv_s test_msvcrt_strdup test_msvcrt_stricmp test_msvcrt_errno_shim test_msvcrt_strcase test_msvcrt_strtol test_msvcrt_memicmp test_msvcrt_itoa test_msvcrt_wcsdup test_msvcrt_getpid test_msvcrt_wgetenv_s test_msvcrt_wputenv_s test_msvcrt_wputenv test_msvcrt_wgetenv test_msvcrt_scanf test_msvcrt_fdio test_msvcrt_swprintf# 32-bit guest SEH fixture: runs under wibo32 (i686 and x86_64 host builds), not under wibo64.
 ifneq ($(GUEST64),1)
-FIXTURE_NAMES += test_seh test_unwind_seh32 test_exit_unwind test_collide test_veh test_capture_context test_redirect test_eflags
+FIXTURE_NAMES += test_seh test_unwind_seh32 test_exit_unwind test_collide test_veh test_capture_context test_redirect test_eflags test_xmm32
 # The 32-bit unwind walks the guest ebp chain, so its frames must keep frame pointers.
 TEST_CFLAGS_test_unwind_seh32 := -fno-omit-frame-pointer
 TEST_CFLAGS_test_exit_unwind := -fno-omit-frame-pointer
 TEST_CFLAGS_test_collide := -fno-omit-frame-pointer
 TEST_CFLAGS_test_redirect := -fno-omit-frame-pointer
 TEST_CFLAGS_test_eflags := -fno-omit-frame-pointer
+TEST_CFLAGS_test_xmm32 := -msse
 endif
 # x64 unwind tables are only registered by the wibo64 build.
 ifeq ($(GUEST64),1)

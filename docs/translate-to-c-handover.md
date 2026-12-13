@@ -166,6 +166,12 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
 - Vectored exception and continue handlers are implemented and run before
   the SEH search. `RtlCaptureContext` captures control and integer
   registers on both widths; volatile registers are zero.
+- 32-bit fault contexts now carry the FXSAVE image in `ExtendedRegisters`
+  and a translated FSAVE image in `FloatSave` (`resumeGuestFault`);
+  handler edits through either view are written back. The FSAVE
+  tag/status DWORD fields and the ST(0) offset differ from Wine.
+  `_XcptFilter` treats `SIG_IGN` for SIGSEGV/SIGILL as search, where Wine
+  resumes; see `docs/unwinding.md`.
 
 ### Loader, files, processes, and system APIs
 

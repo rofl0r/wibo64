@@ -523,6 +523,95 @@ __asm__(".text\n"
 extern char wiboEflagsTramp32[];
 #endif
 
+// Copies the faulting FXSAVE image into the 32-bit CONTEXT. ExtendedRegisters
+// holds the image verbatim (MXCSR at +24, XMM0-15 at +160), as Wine does.
+// FloatSave holds the legacy FSAVE layout translated from the same image:
+// control/status/tag word fields at +0/+4/+12, register area from +32.
+// The layout matches FLOATING_SAVE_AREA (DWORD fields). The tag word needs
+// conversion: FXSAVE stores which physical registers are valid in its tag
+// map, FSAVE stores per-ST(i) valid bits in ST(i) order; the status word
+// also names the top-of-stack register, which both translations use.
+static void faultFloatTags(const unsigned char *fx, uint16_t *validBits) {
+	uint16_t headerTags;
+	uint16_t status;
+	memcpy(&headerTags, fx + 12, sizeof(headerTags));
+	memcpy(&status, fx + 4, sizeof(status));
+	unsigned top = (status >> 11) & 7;
+	uint16_t valid = 0;
+	for (unsigned i = 0; i < 8; i++) {
+		unsigned reg = (top + i) & 7;
+		if (headerTags & (1u << reg)) {
+			valid |= (uint16_t)(1u << i);
+		}
+	}
+	*validBits = valid;
+}
+
+// Inverse of faultFloatTags: FSAVE per-ST(i) valid bits (in ST(i) order)
+// to the FXSAVE physical-register tag map. The status word top field in
+// the image being written names the mapping, so it stays intact.
+static void faultFloatTagsToFx(const unsigned char *fs, const unsigned char *fxStatus, uint16_t *headerTags) {
+	uint16_t valid;
+	uint16_t status;
+	memcpy(&valid, fs + 12, sizeof(valid));
+	memcpy(&status, fxStatus + 4, sizeof(status));
+	unsigned top = (status >> 11) & 7;
+	uint16_t tags = 0;
+	for (unsigned i = 0; i < 8; i++) {
+		if (valid & (1u << i)) {
+			unsigned reg = (top + i) & 7;
+			tags |= (uint16_t)(1u << reg);
+		}
+	}
+	*headerTags = tags;
+}
+
+// x87 register area bytes: FSAVE packs ST(0)..ST(7) tightly (10 bytes
+// each); FXSAVE pads each register to 16 bytes. Translated in both
+// directions by faultFloatContext and faultFloatToUcontext.
+static void faultFloatContext(const unsigned char *fx, CONTEXT *ctx) {
+	memcpy(ctx->ExtendedRegisters, fx, sizeof(ctx->ExtendedRegisters));
+	unsigned char *fs = ctx->FloatSave;
+	memset(fs, 0, sizeof(ctx->FloatSave));
+	memcpy(fs + 0, fx + 0, 2);
+	memcpy(fs + 4, fx + 4, 2);
+	uint16_t valid;
+	faultFloatTags(fx, &valid);
+	memcpy(fs + 12, &valid, sizeof(valid));
+	for (int i = 0; i < 8; i++) {
+		memcpy(fs + 32 + i * 10, fx + 32 + i * 16, 10);
+	}
+}
+
+// Writes a handler-edited CONTEXT back into the signal frame FXSAVE image.
+// FloatSave is authoritative for the x87 state. For MXCSR and XMM,
+// ExtendedRegisters wins when the handler changed it; an untouched
+// ExtendedRegisters keeps the captured values, and a FloatSave-only edit
+// of the x87 area still lands through the FloatSave copy above.
+static void faultFloatToUcontext(const CONTEXT *ctx, const CONTEXT *captured, unsigned char *fx) {
+	const unsigned char *fs = ctx->FloatSave;
+	const unsigned char *er = ctx->ExtendedRegisters;
+	memcpy(fx + 0, fs + 0, 2);
+	memcpy(fx + 4, fs + 4, 2);
+	uint16_t headerTags;
+	faultFloatTagsToFx(fs, fx, &headerTags);
+	memcpy(fx + 12, &headerTags, sizeof(headerTags));
+	for (int i = 0; i < 8; i++) {
+		memcpy(fx + 32 + i * 16, fs + 32 + i * 10, 10);
+	}
+	memcpy(fx + 24, er + 24, 4);
+	memcpy(fx + 160, er + 160, 16 * 16);
+	// An ExtendedRegisters-only x87 edit (captured FloatSave unchanged)
+	// wins over the FloatSave copy; both equal the capture otherwise.
+	if (memcmp(er + 32, captured->ExtendedRegisters + 32, 8 * 16) != 0 &&
+		memcmp(fs + 32, captured->FloatSave + 32, 80) == 0) {
+		memcpy(fx + 32, er + 32, 8 * 16);
+		memcpy(fx + 0, er + 0, 2);
+		memcpy(fx + 4, er + 4, 2);
+		memcpy(fx + 12, er + 12, 2);
+	}
+}
+
 // Resumes the guest at the context a handler left behind. Returns false if no handler continued execution. The TEB
 // is then left as the filter and report expect it: host segments, with the guest stack pointer for the filter.
 __attribute__((no_stack_protector)) static bool resumeGuestFault(TEB *teb, GuestFaultState *state,
@@ -542,9 +631,28 @@ __attribute__((no_stack_protector)) static bool resumeGuestFault(TEB *teb, Guest
 	ctx.Esi = (uint32_t)g[GREG_ESI];
 	ctx.Edi = (uint32_t)g[GREG_EDI];
 	ctx.EFlags = (uint32_t)g[REG_EFL];
+#if defined(__linux__)
+	// The signal frame FXSAVE area, read through raw offsets as on the
+	// Win64 path: a pointer on x86_64 hosts, a REG_FP slot on i386 hosts.
+#if defined(__i386__)
+	unsigned char *faultFx = (unsigned char *)(uintptr_t)g[REG_FP];
+#else
+	unsigned char *faultFx = (unsigned char *)(uintptr_t)uc->uc_mcontext.fpregs;
+#endif
+	if (faultFx) {
+		ctx.ContextFlags |= CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
+		faultFloatContext(faultFx, &ctx);
+	}
+	CONTEXT captured = ctx;
+#endif
 	if (!dispatchGuestRegistrations(teb, record, &ctx, (uintptr_t)ctx.Esp)) {
 		return false;
 	}
+#if defined(__linux__)
+	if (faultFx) {
+		faultFloatToUcontext(&ctx, &captured, faultFx);
+	}
+#endif
 	teb->CurrentStackPointer = state->hostSp;
 #if defined(__i386__)
 	// Guest-running state again. The sigreturn restores the guest's segments from the ucontext.
