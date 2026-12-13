@@ -34,6 +34,7 @@ extern const ModuleStub lib_lmgr;
 extern const ModuleStub lib_mscoree;
 #if WIBO_HAS_MSVCRT
 extern ModuleStub lib_msvcrt;
+extern ModuleStub lib_msvcr7x;
 #endif
 #if WIBO_HAS_MSVCIRT
 extern ModuleStub lib_msvcirt;
@@ -352,6 +353,9 @@ static ModuleRegistry *lockRegistry(void) {
 #endif
 #if WIBO_HAS_MSVCR71
 			&lib_msvcr71,
+#endif
+#if WIBO_HAS_MSVCRT
+			&lib_msvcr7x,
 #endif
 #if WIBO_HAS_MSVCR90
 			&lib_msvcr90,

@@ -1140,6 +1140,64 @@ int CDECL msvcrt_vprintf(LPCSTR format, void *ap) {
 	return printToStream(stdout, format, &src);
 }
 
+// Wide stream output formats like swprintf: the format is narrowed for parsing
+// and string arguments stay wide. The narrowed result goes to the host stream.
+static int wideFormatBounded(LPWSTR buf, size_t count, LPCWSTR format, ArgSource *src);
+
+static int widePrintToStream(FILE *f, LPCWSTR format, ArgSource *src) {
+	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
+	src->wideFmt = 1;
+	int n = printToStream(f, narrowFmt, src);
+	free(narrowFmt);
+	return n;
+}
+
+int CDECL_VARARG msvcrt_wprintf(LPCWSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	va_list ap;
+	va_start(ap, format);
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = widePrintToStream(stdout, format, &src);
+	va_end(ap);
+	return n;
+}
+
+int CDECL msvcrt_vwprintf(LPCWSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	return widePrintToStream(stdout, format, &src);
+}
+
+int CDECL_VARARG msvcrt_fwprintf(void *stream, LPCWSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f) {
+		return -1;
+	}
+	va_list ap;
+	va_start(ap, format);
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = widePrintToStream(f, format, &src);
+	va_end(ap);
+	return n;
+}
+
+int CDECL msvcrt_vfwprintf(void *stream, LPCWSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f) {
+		return -1;
+	}
+	ArgSource src = {.host = NULL, .ms = ap};
+	return widePrintToStream(f, format, &src);
+}
+
+int CDECL msvcrt_vswprintf(LPWSTR buf, LPCWSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	return wideFormatBounded(buf, SIZE_MAX, format, &src);
+}
+
 // Formats into a NUL-terminated guest buffer. Returns the character count.
 static int formatToGuest(char *dst, LPCSTR fmt, ArgSource *src) {
 	OutBuf o = {0};
@@ -1782,6 +1840,101 @@ int CDECL msvcrt_fputs(LPCSTR str, void *stream) {
 	HOST_CONTEXT_GUARD();
 	FILE *f = hostStream(stream);
 	return f ? fputs(str, f) : EOF;
+}
+
+// Wide character IO narrows through the host byte stream, widened per byte.
+int CDECL msvcrt_fgetwc(void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f) {
+		return EOF;
+	}
+	int c = fgetc(f);
+	return c == EOF ? EOF : (unsigned char)c;
+}
+
+int CDECL msvcrt_getwc(void *stream) { return msvcrt_fgetwc(stream); }
+
+int CDECL msvcrt_getwchar(void) {
+	HOST_CONTEXT_GUARD();
+	int c = fgetc(stdin);
+	return c == EOF ? EOF : (unsigned char)c;
+}
+
+int CDECL msvcrt_fputwc(int ch, void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f) {
+		return EOF;
+	}
+	return fputc(ch & 0xFF, f) == EOF ? EOF : (ch & 0xFFFF);
+}
+
+int CDECL msvcrt_putwc(int ch, void *stream) { return msvcrt_fputwc(ch, stream); }
+
+int CDECL msvcrt_putwchar(int ch) {
+	HOST_CONTEXT_GUARD();
+	return fputc(ch & 0xFF, stdout) == EOF ? EOF : (ch & 0xFFFF);
+}
+
+int CDECL msvcrt_ungetwc(int ch, void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f) {
+		return EOF;
+	}
+	return ungetc(ch & 0xFF, f) == EOF ? EOF : (ch & 0xFFFF);
+}
+
+LPWSTR CDECL msvcrt_fgetws(LPWSTR buf, int n, void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f || !buf || n <= 0) {
+		return NULL;
+	}
+	int i = 0;
+	while (i < n - 1) {
+		int c = fgetc(f);
+		if (c == EOF) {
+			break;
+		}
+		buf[i++] = (uint16_t)(unsigned char)c;
+		if (c == '\n') {
+			break;
+		}
+	}
+	if (i == 0) {
+		return NULL;
+	}
+	buf[i] = 0;
+	return buf;
+}
+
+int CDECL msvcrt_fputws(LPCWSTR buf, void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f || !buf) {
+		return EOF;
+	}
+	for (size_t i = 0; buf[i]; i++) {
+		if (fputc(buf[i] & 0xFF, f) == EOF) {
+			return EOF;
+		}
+	}
+	return 0;
+}
+
+int CDECL msvcrt_putws(LPCWSTR buf) {
+	HOST_CONTEXT_GUARD();
+	if (!buf) {
+		return EOF;
+	}
+	for (size_t i = 0; buf[i]; i++) {
+		if (fputc(buf[i] & 0xFF, stdout) == EOF) {
+			return EOF;
+		}
+	}
+	return fputc('\n', stdout) == EOF ? EOF : 0;
 }
 
 int CDECL msvcrt_fgetc(void *stream) {
@@ -3395,6 +3548,68 @@ LPSTR CDECL msvcrt__mbstok(LPSTR str, LPCSTR delim) {
 	return strtok(str, delim);
 }
 
+LPSTR CDECL msvcrt__mbscat(LPSTR dest, LPCSTR src) {
+	HOST_CONTEXT_GUARD();
+	return strcat(dest, src);
+}
+
+LPSTR CDECL msvcrt__mbscpy(LPSTR dest, LPCSTR src) {
+	HOST_CONTEXT_GUARD();
+	return strcpy(dest, src);
+}
+
+LPSTR CDECL msvcrt__mbsncat(LPSTR dest, LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return strncat(dest, src, count);
+}
+
+LPSTR CDECL msvcrt__mbsncpy(LPSTR dest, LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return strncpy(dest, src, count);
+}
+
+LPSTR CDECL msvcrt__mbsnbcat(LPSTR dest, LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	// Append at most count bytes of src, then terminate. Byte semantics match
+	// the single-byte code page this runtime models.
+	char *end = dest + strlen(dest);
+	size_t i = 0;
+	while (i < count && src[i]) {
+		end[i] = src[i];
+		i++;
+	}
+	end[i] = '\0';
+	return dest;
+}
+
+SIZE_T CDECL msvcrt__mbsnbcnt(LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	size_t n = 0;
+	while (n < count && src[n]) {
+		n++;
+	}
+	return n;
+}
+
+SIZE_T CDECL msvcrt__mbsnccnt(LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return msvcrt__mbsnbcnt(src, count);
+}
+
+LPSTR CDECL msvcrt__mbsdup(LPCSTR src) {
+	HOST_CONTEXT_GUARD();
+	if (!src) {
+		return NULL;
+	}
+	size_t len = strlen(src) + 1;
+	LPSTR copy = (LPSTR)wibo_heap_guestMalloc(len);
+	if (!copy) {
+		return NULL;
+	}
+	memcpy(copy, src, len);
+	return copy;
+}
+
 SIZE_T CDECL msvcrt_strcspn(LPCSTR str, LPCSTR reject) {
 	HOST_CONTEXT_GUARD();
 	return strcspn(str, reject);
@@ -3765,6 +3980,21 @@ int CDECL_VARARG msvcrt__sopen(LPCSTR filename, int flags, int shflag, ...) {
 	return openMsFlags(filename, flags, mode);
 }
 
+int CDECL_VARARG msvcrt__wopen(LPCWSTR filename, int flags, ...) {
+	HOST_CONTEXT_GUARD();
+	int mode = 0;
+	if (flags & MS_O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = va_arg(ap, int);
+		va_end(ap);
+	}
+	char *narrow = wstr_to_ascii(filename, SIZE_MAX);
+	int rc = openMsFlags(narrow, flags, mode);
+	free(narrow);
+	return rc;
+}
+
 int CDECL msvcrt__access(LPCSTR filename, int mode) {
 	HOST_CONTEXT_GUARD();
 	char *path = files_pathFromWindows(filename);
@@ -4038,6 +4268,38 @@ char *CDECL msvcrt__fullpath(char *absPath, LPCSTR relPath, SIZE_T maxLength) {
 	return dst;
 }
 
+LPWSTR CDECL msvcrt__wfullpath(LPWSTR absPath, LPCWSTR relPath, SIZE_T maxLength) {
+	HOST_CONTEXT_GUARD();
+	char *narrowRel = wstr_to_ascii(relPath, SIZE_MAX);
+	char *narrowAbs = msvcrt__fullpath(NULL, narrowRel, 0);
+	free(narrowRel);
+	if (!narrowAbs) {
+		return NULL;
+	}
+	size_t len = strlen(narrowAbs);
+	LPWSTR wideAbs;
+	if (absPath) {
+		if (len >= maxLength) {
+			// narrowAbs is guest heap memory.
+			wibo_heap_guestFree(narrowAbs);
+			errno = ERANGE;
+			return NULL;
+		}
+		wideAbs = absPath;
+	} else {
+		wideAbs = (LPWSTR)wibo_heap_guestMalloc((len + 1) * sizeof(uint16_t));
+		if (!wideAbs) {
+			wibo_heap_guestFree(narrowAbs);
+			return NULL;
+		}
+	}
+	for (size_t i = 0; i <= len; i++) {
+		wideAbs[i] = (uint16_t)(unsigned char)narrowAbs[i];
+	}
+	wibo_heap_guestFree(narrowAbs);
+	return wideAbs;
+}
+
 // Writes the first match into pathbuf, or an empty string when nothing matches.
 void CDECL msvcrt__searchenv(LPCSTR file, LPCSTR varname, LPSTR pathbuf) {
 	HOST_CONTEXT_GUARD();
@@ -4153,6 +4415,315 @@ int64_t CDECL msvcrt__time64(int64_t *out) {
 		*out = now;
 	}
 	return now;
+}
+
+LPWSTR CDECL msvcrt__wctime(const LONG *t) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = msvcrt_ctime(t);
+	static __thread uint16_t *t_wide;
+	if (t_wide) {
+		wibo_heap_guestFree(t_wide);
+		t_wide = NULL;
+	}
+	size_t len = strlen(narrow);
+	t_wide = (uint16_t *)wibo_heap_guestMalloc((len + 1) * sizeof(uint16_t));
+	if (!t_wide) {
+		return NULL;
+	}
+	for (size_t i = 0; i <= len; i++) {
+		t_wide[i] = (uint16_t)(unsigned char)narrow[i];
+	}
+	return (LPWSTR)toGuestPtr(t_wide);
+}
+
+char *CDECL msvcrt__ui64toa(unsigned long long value, LPSTR buf, int radix) {
+	HOST_CONTEXT_GUARD();
+	if (radix < 2 || radix > 36) {
+		buf[0] = '\0';
+		return buf;
+	}
+	char tmp[66];
+	int i = 0;
+	if (value == 0) {
+		tmp[i++] = '0';
+	} else {
+		while (value) {
+			unsigned digit = (unsigned)(value % (unsigned long long)radix);
+			tmp[i++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+			value /= (unsigned long long)radix;
+		}
+	}
+	for (int k = 0; k < i; k++) {
+		buf[k] = tmp[i - 1 - k];
+	}
+	buf[i] = '\0';
+	return buf;
+}
+
+LPWSTR CDECL msvcrt_wcsncpy(LPWSTR dest, LPCWSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	for (SIZE_T i = 0; i < count; i++) {
+		dest[i] = src[i];
+	}
+	return dest;
+}
+
+int CDECL msvcrt_iswprint(int ch) {
+	HOST_CONTEXT_GUARD();
+	return iswprint((wint_t)ch);
+}
+
+void CDECL msvcrt__c_exit(void) {
+	HOST_CONTEXT_GUARD();
+	msvcrt__cexit();
+}
+
+void CDECL msvcrt__seh_longjmp_unwind(void *context, void *coef) {
+	HOST_CONTEXT_GUARD();
+	(void)context;
+	(void)coef;
+	// MSVCR70 longjmp unwind notification. No frames are registered here, so
+	// there is nothing to unwind for this call shape.
+}
+
+int CDECL_VARARG msvcrt__wsopen(LPCWSTR filename, int flags, int shflag, ...) {
+	HOST_CONTEXT_GUARD();
+	(void)shflag;
+	int mode = 0;
+	if (flags & MS_O_CREAT) {
+		va_list ap;
+		va_start(ap, shflag);
+		mode = va_arg(ap, int);
+		va_end(ap);
+	}
+	char *narrow = wstr_to_ascii(filename, SIZE_MAX);
+	int rc = openMsFlags(narrow, flags, mode);
+	free(narrow);
+	return rc;
+}
+
+void *CDECL msvcrt__wfsopen(LPCWSTR filename, LPCWSTR mode, int shflag) {
+	HOST_CONTEXT_GUARD();
+	(void)shflag;
+	char *nFile = wstr_to_ascii(filename, SIZE_MAX);
+	char *nMode = wstr_to_ascii(mode, SIZE_MAX);
+	void *rc = msvcrt_fopen(nFile, nMode);
+	free(nFile);
+	free(nMode);
+	return rc;
+}
+
+int CDECL msvcrt__putwch(int ch) {
+	HOST_CONTEXT_GUARD();
+	return fputc(ch & 0xFF, stdout) == EOF ? EOF : (ch & 0xFFFF);
+}
+
+int CDECL msvcrt__cputws(LPCWSTR buf) {
+	HOST_CONTEXT_GUARD();
+	if (!buf) {
+		return EOF;
+	}
+	for (size_t i = 0; buf[i]; i++) {
+		if (fputc(buf[i] & 0xFF, stdout) == EOF) {
+			return EOF;
+		}
+	}
+	return fputc('\n', stdout) == EOF ? EOF : 0;
+}
+
+int CDECL msvcrt_clock(void) {
+	HOST_CONTEXT_GUARD();
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int)((ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL) & 0x7FFFFFFFLL);
+}
+
+void CDECL msvcrt__resetstkoflw(void) {
+	HOST_CONTEXT_GUARD();
+	// No stack probe state is tracked for guest code.
+}
+
+LPWSTR CDECL msvcrt__ultow(unsigned long value, LPWSTR buf, int radix) {
+	HOST_CONTEXT_GUARD();
+	char narrow[34];
+	msvcrt__ultoa(value, narrow, radix);
+	size_t len = strlen(narrow);
+	for (size_t i = 0; i <= len; i++) {
+		buf[i] = (uint16_t)(unsigned char)narrow[i];
+	}
+	return buf;
+}
+
+// MSVC x86 jmp_buf prefix. Only this runtime's longjmp reads these fields.
+typedef struct {
+	uint32_t ebx;
+	uint32_t esi;
+	uint32_t edi;
+	uint32_t ebp;
+	uint32_t esp;
+	uint32_t eip;
+	uint32_t registration;
+} MsJmpBuf;
+
+int CDECL msvcrt__setjmp3(void *buf, int init) {
+	HOST_CONTEXT_GUARD();
+#if defined(WIBO_GUEST64)
+	(void)buf;
+	(void)init;
+	return 0;
+#else
+	(void)init;
+	MsJmpBuf *jb = (MsJmpBuf *)buf;
+	kernel32_guestCallerRegs(&jb->ebx, &jb->esi, &jb->edi, &jb->ebp, &jb->eip, &jb->esp, 8);
+	jb->registration = currentThreadTeb->Tib.ExceptionList;
+	return 0;
+#endif
+}
+
+int CDECL msvcrt_longjmp(void *buf, int value) {
+	HOST_CONTEXT_GUARD();
+#if defined(WIBO_GUEST64)
+	(void)buf;
+	(void)value;
+	fprintf(stderr, "wibo: longjmp is not supported for 64-bit guests\n");
+	_exit(1);
+#else
+	MsJmpBuf *jb = (MsJmpBuf *)buf;
+	uint32_t eax = value ? (uint32_t)value : 1;
+	kernel32_landAt(jb->esp, jb->ebp, jb->eip, eax);
+	return 0;
+#endif
+}
+
+int CDECL msvcrt__vscprintf(LPCSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	OutBuf o = {0};
+	formatMs(&o, format, &src);
+	int n = (int)o.len;
+	free(o.data);
+	return n;
+}
+
+int CDECL msvcrt__vscwprintf(LPCWSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	src.wideFmt = 1;
+	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
+	OutBuf o = {0};
+	formatMs(&o, narrowFmt, &src);
+	free(narrowFmt);
+	int n = (int)o.len;
+	free(o.data);
+	return n;
+}
+
+LPWSTR CDECL msvcrt_wcsncat(LPWSTR dest, LPCWSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	size_t dlen = wstrlen(dest);
+	size_t i = 0;
+	while (i < count && src[i]) {
+		dest[dlen + i] = src[i];
+		i++;
+	}
+	dest[dlen + i] = 0;
+	return dest;
+}
+
+int CDECL msvcrt__wcsnicmp(LPCWSTR a, LPCWSTR b, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	for (SIZE_T i = 0; i < count; i++) {
+		int ca = a[i] ? towlower(a[i]) : 0;
+		int cb = b[i] ? towlower(b[i]) : 0;
+		if (ca != cb) {
+			return ca - cb;
+		}
+		if (!a[i]) {
+			break;
+		}
+	}
+	return 0;
+}
+
+long CDECL msvcrt_wcstol(LPCWSTR str, LPWSTR *end, int radix) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	char *narrowEnd = NULL;
+	long value = strtol(narrow, &narrowEnd, radix);
+	if (end) {
+		*end = (LPWSTR)(str + (narrowEnd - narrow));
+	}
+	free(narrow);
+	return value;
+}
+
+int CDECL msvcrt_isupper(int ch) {
+	HOST_CONTEXT_GUARD();
+	return isupper(ch);
+}
+
+int CDECL msvcrt_islower(int ch) {
+	HOST_CONTEXT_GUARD();
+	return islower(ch);
+}
+
+static uint16_t *guestWideStringCopy(const char *s) {
+	size_t len = strlen(s);
+	uint16_t *copy = (uint16_t *)wibo_heap_guestMalloc((len + 1) * sizeof(uint16_t));
+	if (!copy) {
+		return NULL;
+	}
+	for (size_t i = 0; i <= len; i++) {
+		copy[i] = (uint16_t)(unsigned char)s[i];
+	}
+	return copy;
+}
+
+static GUEST_PTR guestWideStringArray(char **items) {
+	size_t count = 0;
+	while (items[count]) {
+		count++;
+	}
+	GUEST_PTR *out = (GUEST_PTR *)wibo_heap_guestMalloc((count + 1) * sizeof *out);
+	if (!out) {
+		return GUEST_NULL;
+	}
+	for (size_t i = 0; i < count; i++) {
+		out[i] = toGuestPtr(guestWideStringCopy(items[i]));
+	}
+	out[count] = GUEST_NULL;
+	return toGuestPtr(out);
+}
+
+static GUEST_PTR g_winitenv;
+
+GUEST_PTR *CDECL msvcrt___p___winitenv(void) {
+	HOST_CONTEXT_GUARD();
+	if (!g_winitenv) {
+		g_winitenv = guestWideStringArray(environ);
+	}
+	return &g_winitenv;
+}
+
+int CDECL msvcrt___wgetmainargs(int *argc, LPWSTR **argv, LPWSTR *env, int useGlob, void *startupInfo) {
+	HOST_CONTEXT_GUARD();
+	(void)useGlob;
+	(void)startupInfo;
+	if (argc) {
+		*argc = wibo_argc;
+	}
+	if (argv) {
+		*(GUEST_PTR *)argv = guestWideStringArray(wibo_argv);
+	}
+	if (env) {
+		*(GUEST_PTR *)env = *msvcrt___p___winitenv();
+	}
+	return 0;
+}
+
+char *CDECL msvcrt___unDNameEx(char *output, const char *name, int maxLen, void *alloc, void *freeFn,
+							   unsigned short flags) {
+	return msvcrt___unDName(output, name, maxLen, alloc, freeFn, flags);
 }
 
 LPSTR CDECL msvcrt_ctime(const LONG *t) {
@@ -4421,6 +4992,213 @@ LONG CDECL msvcrt__findfirst(LPCSTR spec, void *out) {
 	return slot;
 }
 
+static void narrowToWideStringBuf(LPWSTR dst, const char *src, size_t maxChars) {
+	size_t i = 0;
+	while (i + 1 < maxChars && src[i]) {
+		dst[i] = (uint16_t)(unsigned char)src[i];
+		i++;
+	}
+	dst[i] = 0;
+}
+
+static void convertFindDataWide(void *wideOut, const void *narrowOut) {
+	const MsFinddata *n = (const MsFinddata *)narrowOut;
+	memset(wideOut, 0, sizeof(MsFinddata) + 260 * sizeof(uint16_t));
+	memcpy(wideOut, narrowOut, offsetof(MsFinddata, name));
+	narrowToWideStringBuf((LPWSTR)((char *)wideOut + offsetof(MsFinddata, name)), n->name, 260);
+}
+
+LONG CDECL msvcrt__wfindfirst(LPCWSTR spec, void *out) {
+	HOST_CONTEXT_GUARD();
+	char *narrowSpec = wstr_to_ascii(spec, SIZE_MAX);
+	unsigned char tmp[280];
+	LONG handle = msvcrt__findfirst(narrowSpec, tmp);
+	free(narrowSpec);
+	if (handle < 0) {
+		return -1;
+	}
+	convertFindDataWide(out, tmp);
+	return handle;
+}
+
+LONG CDECL msvcrt__wfindfirst64(LPCWSTR spec, void *out) { return msvcrt__wfindfirst(spec, out); }
+
+int CDECL msvcrt__wfindnext(LONG handle, void *out) {
+	HOST_CONTEXT_GUARD();
+	unsigned char tmp[280];
+	int rc = msvcrt__findnext(handle, tmp);
+	if (rc != 0) {
+		return rc;
+	}
+	convertFindDataWide(out, tmp);
+	return 0;
+}
+
+int CDECL msvcrt__wfindnext64(LONG handle, void *out) { return msvcrt__wfindnext(handle, out); }
+
+int CDECL msvcrt__waccess(LPCWSTR filename, int mode) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(filename, SIZE_MAX);
+	int rc = msvcrt__access(narrow, mode);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wchdir(LPCWSTR dirname) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(dirname, SIZE_MAX);
+	int rc = msvcrt__chdir(narrow);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wmkdir(LPCWSTR dirname) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(dirname, SIZE_MAX);
+	int rc = msvcrt__mkdir(narrow);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wrmdir(LPCWSTR dirname) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(dirname, SIZE_MAX);
+	int rc = msvcrt__rmdir(narrow);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wremove(LPCWSTR path) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(path, SIZE_MAX);
+	int rc = msvcrt_remove(narrow);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wrename(LPCWSTR oldName, LPCWSTR newName) {
+	HOST_CONTEXT_GUARD();
+	char *from = wstr_to_ascii(oldName, SIZE_MAX);
+	char *to = wstr_to_ascii(newName, SIZE_MAX);
+	int rc = msvcrt_rename(from, to);
+	free(from);
+	free(to);
+	return rc;
+}
+
+int CDECL msvcrt__wunlink(LPCWSTR filename) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(filename, SIZE_MAX);
+	int rc = msvcrt__unlink(narrow);
+	free(narrow);
+	return rc;
+}
+
+LPWSTR CDECL msvcrt__wgetcwd(LPWSTR buf, int size) {
+	HOST_CONTEXT_GUARD();
+	char narrowBuf[PATH_MAX];
+	char *rc = msvcrt__getcwd(narrowBuf, sizeof(narrowBuf));
+	if (!rc) {
+		return NULL;
+	}
+	size_t len = strlen(narrowBuf);
+	if (buf) {
+		if ((int)len + 1 > size) {
+			errno = ERANGE;
+			return NULL;
+		}
+		for (size_t i = 0; i <= len; i++) {
+			buf[i] = (uint16_t)(unsigned char)narrowBuf[i];
+		}
+		return buf;
+	}
+	LPWSTR wide = (LPWSTR)wibo_heap_guestMalloc((len + 1) * sizeof(uint16_t));
+	if (!wide) {
+		return NULL;
+	}
+	for (size_t i = 0; i <= len; i++) {
+		wide[i] = (uint16_t)(unsigned char)narrowBuf[i];
+	}
+	return wide;
+}
+
+int CDECL msvcrt__wutime(LPCWSTR filename, const void *times) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(filename, SIZE_MAX);
+	int rc = msvcrt__utime(narrow, times);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wutime64(LPCWSTR filename, const void *times) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(filename, SIZE_MAX);
+	int rc = msvcrt__utime64(narrow, times);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wstat(LPCWSTR path, void *buf) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(path, SIZE_MAX);
+	int rc = msvcrt__stat(narrow, buf);
+	free(narrow);
+	return rc;
+}
+
+int CDECL msvcrt__wstat64(LPCWSTR path, void *buf) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(path, SIZE_MAX);
+	int rc = msvcrt__stat64(narrow, buf);
+	free(narrow);
+	return rc;
+}
+
+void CDECL msvcrt__wsplitpath(LPCWSTR path, LPWSTR drive, LPWSTR dir, LPWSTR fname, LPWSTR ext) {
+	HOST_CONTEXT_GUARD();
+	char *narrowPath = wstr_to_ascii(path, SIZE_MAX);
+	char bufDrive[4], bufDir[PATH_MAX], bufFname[512], bufExt[512];
+	msvcrt__splitpath(narrowPath, drive ? bufDrive : NULL, dir ? bufDir : NULL, fname ? bufFname : NULL, ext ? bufExt : NULL);
+	free(narrowPath);
+	if (drive) {
+		narrowToWideStringBuf(drive, bufDrive, 4);
+	}
+	if (dir) {
+		narrowToWideStringBuf(dir, bufDir, PATH_MAX);
+	}
+	if (fname) {
+		narrowToWideStringBuf(fname, bufFname, 512);
+	}
+	if (ext) {
+		narrowToWideStringBuf(ext, bufExt, 512);
+	}
+}
+
+void CDECL msvcrt__wmakepath(LPWSTR path, LPCWSTR drive, LPCWSTR dir, LPCWSTR fname, LPCWSTR ext) {
+	HOST_CONTEXT_GUARD();
+	char *nDrive = drive ? wstr_to_ascii(drive, SIZE_MAX) : NULL;
+	char *nDir = dir ? wstr_to_ascii(dir, SIZE_MAX) : NULL;
+	char *nFname = fname ? wstr_to_ascii(fname, SIZE_MAX) : NULL;
+	char *nExt = ext ? wstr_to_ascii(ext, SIZE_MAX) : NULL;
+	char narrowPath[PATH_MAX];
+	msvcrt__makepath(narrowPath, nDrive, nDir, nFname, nExt);
+	free(nDrive);
+	free(nDir);
+	free(nFname);
+	free(nExt);
+	narrowToWideStringBuf(path, narrowPath, PATH_MAX);
+}
+
+int CDECL msvcrt__wchmod(LPCWSTR path, int mode) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(path, SIZE_MAX);
+	char *host = files_pathFromWindows(narrow);
+	int rc = chmod(host, mode);
+	free(host);
+	free(narrow);
+	return rc;
+}
+
 int CDECL msvcrt__findnext(LONG handle, void *out) {
 	HOST_CONTEXT_GUARD();
 	pthread_mutex_lock(&g_findLock);
@@ -4533,6 +5311,19 @@ ModuleStub lib_msvcrt = {
 	.names =
 		(const char *[]){
 			"msvcrt",
+			NULL,
+		},
+	.byName = msvcrtResolveByName,
+};
+
+// MSVC 7 guests import msvcr70.dll or msvcr71.dll. Alias both names to the shared
+// implementation. Registered after the embedded Wine msvcr71 stub when present, so
+// that build keeps serving Wine's PE for those names (first alias wins).
+ModuleStub lib_msvcr7x = {
+	.names =
+		(const char *[]){
+			"msvcr70",
+			"msvcr71",
 			NULL,
 		},
 	.byName = msvcrtResolveByName,
