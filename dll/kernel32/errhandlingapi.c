@@ -633,9 +633,18 @@ __attribute__((no_stack_protector)) static bool resumeGuestFault(TEB *teb, Guest
 	ctx.EFlags = (uint32_t)g[REG_EFL];
 #if defined(__linux__)
 	// The signal frame FXSAVE area, read through raw offsets as on the
-	// Win64 path: a pointer on x86_64 hosts, a REG_FP slot on i386 hosts.
+	// Win64 path. On x86_64 hosts fpregs points at the FXSAVE image
+	// directly (mxcsr at +24, xmm at +160). On i386 hosts fpregs points
+	// at the kernel _fpstate_32 frame: legacy FSAVE environment first
+	// (cw/sw/tag, packed ST regs), then the FXSR environment at +112
+	// (mxcsr at +136 abs, xmm at +112+160=+272 abs). Probe verified on
+	// musl i686 native and under qemu-i386. There is no REG_FP slot on
+	// either libc i386 gregset, so the pointer is the only route.
 #if defined(__i386__)
-	unsigned char *faultFx = (unsigned char *)(uintptr_t)g[REG_FP];
+	unsigned char *faultFx = (unsigned char *)(uintptr_t)uc->uc_mcontext.fpregs;
+	if (faultFx) {
+		faultFx += 112;
+	}
 #else
 	unsigned char *faultFx = (unsigned char *)(uintptr_t)uc->uc_mcontext.fpregs;
 #endif
@@ -1483,7 +1492,8 @@ __asm__(".text\n"
 		"\tmovl 8(%ecx), %ebp\n"
 		"\tmovl 4(%ecx), %esp\n"
 		"\tsubl $4, %esp\n"
-		"\tmovl 32(%ecx), (%esp)\n"
+		"\tmovl 32(%ecx), %eax\n"
+		"\tmovl %eax, (%esp)\n"
 		"\tmovl 12(%ecx), %eax\n"
 		"\tmovl 16(%ecx), %ebx\n"
 		"\tmovl 20(%ecx), %esi\n"
