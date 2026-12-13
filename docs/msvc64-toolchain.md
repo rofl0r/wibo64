@@ -229,8 +229,18 @@ success and uses `test/test_assert.h` (copy it into the scratch
 directory at build time; the MSVC include path does not cover
 `test/`).
 
-Current fixture:
+Current fixtures:
 
+- `test_cxx_eh64.cpp`: MSVC C++ EH through the guest's own
+  `__CxxFrameHandler4` (and `__CxxFrameHandler3` with `/d2FH4-`).
+  Linked `/MT` against the real static CRT, so the binary imports
+  only kernel32 and runs under both Wine (reference) and wibo64.
+  wibo supplies the unwind services only. Covers catch matching,
+  destructor order, nested rethrow, and mismatch-through-inner-try.
+- `test_seh_callee_finally64.c`: callee `__finally` scopes run
+  innermost first when a caller `__except` handles a fault below
+  them. Linked against the generated libraries like the setjmp
+  fixture.
 - `test_setjmp_eh64.c`: a `longjmp` from a deep call crosses
   two `__try`/`__finally` scopes. It checks that both finally
   blocks run, inner first, before `setjmp` resumes. The header
@@ -263,6 +273,10 @@ The script detects the toolset and SDK versions from the tree
 layout, generates the import libraries from the `.def` files,
 compiles each `test/msvc64/test_*.c` under Wine, links it
 against the generated libraries, and runs it under `wibo64`.
+Each `test/msvc64/test_*.cpp` instead links `/MT` against the
+real static CRT (the guest must carry its own frame handler),
+runs under Wine as the reference, then under `wibo64`, for both
+FH4 and FH3.
 
 ## Rules for this tree
 

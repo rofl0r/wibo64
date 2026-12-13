@@ -349,11 +349,15 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
   handled.
 - `XMM` and `MXCSR` are not restored on resume.
 - MSVC C++ rethrow through an inner `try` whose `catch` does not match
-  (`testMismatchThroughInnerTry` in `test/msvc/test_cxx_eh.cpp`) was not
-  handled at the time of writing. The MS CRT's rethrow from its cleanup
-  landing was not matched by the outer `catch`, so the exception ended
-  unhandled (abort, exit code 3). The current MSVC Win64 binaries pass
-  under wibo64; re-check this case on the next CI artifact run.
+  (`testMismatchThroughInnerTry`) and nested rethrow
+  (`testNestedRethrow`) pass under wibo64 with MSVC 14.29 `/MT`
+  binaries (`test/msvc64/test_cxx_eh64.cpp`, FH4 and FH3). Earlier
+  failures here were a stale `t_uhDone` record: a fault-dispatched
+  unwind that landed by resuming from the signal frame never trimmed
+  its entries, so the next fault at the same establisher skipped its
+  UHANDLERs. `dispatchHostFault` now clears the record at dispatch
+  entry and on both landing paths, and `resumeAtContext64` clears it
+  before resuming.
 
 ### MSVC C++ unwinds (Win64, `STATUS_UNWIND_CONSOLIDATE`)
 
