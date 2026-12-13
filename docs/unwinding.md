@@ -130,8 +130,10 @@ Landing paths:
   `-fomit-frame-pointer` code between the raise and the target). Tests that
   unwind through such frames build with `-fno-omit-frame-pointer`
   (`TEST_CFLAGS_test_unwind_seh32` in the Makefile).
-- EBX, ESI and EDI are restored approximately from the link record, and EFLAGS
-  is not restored.
+- EBX, ESI and EDI are restored approximately from the link record. EFLAGS
+  on unwind and longjmp landings is the fixed word 0x202; the redirected-
+  raise landing applies the handler's edited EFlags. See
+  `test/test_eflags.c`.
 - Non-`ContinueSearch` handler results are fatal. Exit unwinds and
   collided unwinds are supported (see RtlUnwindEx steps 1-2).
 - `longjmp` (`msvcrt_longjmp`) lands directly on the `_setjmp3` register

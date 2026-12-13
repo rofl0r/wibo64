@@ -148,7 +148,8 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   that does not return `ExceptionContinueSearch` is fatal.
 - The 32-bit unwind walk depends on an EBP chain and fails for frames built
   without frame pointers. Landing restores EBX/ESI/EDI approximately from the
-  link record and does not restore EFLAGS. Win64 landing restores XMM/MXCSR
+  link record; EFLAGS is the fixed landing word 0x202. Win64 landing
+  restores XMM/MXCSR
   from the captured context (best-effort from call records; exact from
   fault signal frames).
 - Frames discarded by an unwind or longjmp do not return through host code, so
