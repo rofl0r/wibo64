@@ -137,9 +137,11 @@ Landing paths:
   and the setjmp frame itself stays live with its saved trylevel restored.
   Plain `_setjmp` buffers (no cookie) skip the unwind entirely. The capture
   reads the innermost thunk link slots at `_setjmp3` time; the landing
-  discards host frames to the innermost link, so a `longjmp` issued from a
-  different host-call depth than the matching `_setjmp3` still lands on the
-  current depth's link record. 64-bit guests still abort in `longjmp`.
+  selects the link whose guestSp range covers the captured esp, so host
+  frames entered after `_setjmp3` (including callback frames) are discarded
+  correctly. PE32+ guests use `_setjmp`/`_setjmpex`/`longjmp`: `_setjmp`
+  captures through `kernel32_guestCallerContext64` and `longjmp` resumes
+  through `kernel32_landAt64` with no EH cleanup pass.
 
 ### MSVC structured exceptions (`_except_handler3`, PE32)
 

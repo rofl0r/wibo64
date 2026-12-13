@@ -152,8 +152,9 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   host locks held in that span can stay held.
 - 32-bit `longjmp` runs unwind handlers for skipped frames only for
   `_setjmp3` buffers (via `__CxxLongjmpUnwind`); plain `_setjmp` buffers land
-  directly. Capture/landing still effectively assumes matching host-call
-  depth. 64-bit `longjmp` aborts.
+  directly. Landing selects the guest link covering the captured esp, so
+  cross-depth longjmps work. PE32+ `_setjmp`/`longjmp` capture and land
+  through a full context with no EH cleanup pass.
 - `AddVectoredExceptionHandler` is a stub, and the unhandled path skips VEH
   and `__try`/`__except` chains before running the top-level filter.
   `RtlCaptureContext` for 32-bit guests is unsupported and exits.
