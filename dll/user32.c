@@ -8,7 +8,9 @@
 #include "resources.h"
 #include "strutil.h"
 
+#include <ctype.h>
 #include <stdio.h>
+#include <wctype.h>
 
 #define RT_STRING_ID 6
 #define UOI_FLAGS 1
@@ -83,6 +85,54 @@ DWORD WINAPI CharUpperBuffW(LPWSTR lpsz, DWORD cchLength) {
 		lpsz[i] = wcharToUpper(lpsz[i]);
 	}
 	return cchLength;
+}
+
+BOOL WINAPI IsCharAlphaA(CHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharAlphaA(%d)\n", (int)(unsigned char)ch);
+	return isalpha((unsigned char)ch) != 0;
+}
+
+BOOL WINAPI IsCharAlphaW(WCHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharAlphaW(%u)\n", ch);
+	return iswalpha((wint_t)ch) != 0;
+}
+
+BOOL WINAPI IsCharUpperA(CHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharUpperA(%d)\n", (int)(unsigned char)ch);
+	return isupper((unsigned char)ch) != 0;
+}
+
+BOOL WINAPI IsCharUpperW(WCHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharUpperW(%u)\n", ch);
+	return iswupper((wint_t)ch) != 0;
+}
+
+BOOL WINAPI IsCharLowerA(CHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharLowerA(%d)\n", (int)(unsigned char)ch);
+	return islower((unsigned char)ch) != 0;
+}
+
+BOOL WINAPI IsCharLowerW(WCHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharLowerW(%u)\n", ch);
+	return iswlower((wint_t)ch) != 0;
+}
+
+BOOL WINAPI IsCharAlphaNumericA(CHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharAlphaNumericA(%d)\n", (int)(unsigned char)ch);
+	return isalnum((unsigned char)ch) != 0;
+}
+
+BOOL WINAPI IsCharAlphaNumericW(WCHAR ch) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsCharAlphaNumericW(%u)\n", ch);
+	return iswalnum((wint_t)ch) != 0;
 }
 
 LPSTR WINAPI CharNextA(LPCSTR lpsz) {
