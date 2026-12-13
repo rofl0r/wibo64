@@ -130,9 +130,16 @@ Landing paths:
 - Nested unwinds, exit unwinds and non-`ContinueSearch` handler results are
   fatal.
 - `longjmp` (`msvcrt_longjmp`) lands directly on the `_setjmp3` register
-  state through `kernel32_landAt`. It does not run unwind handlers for the
-  skipped frames. The capture reads the innermost thunk link slots, so it
-  only works when setjmp and longjmp run at the same host-call depth.
+  state through `kernel32_landAt`. For `_setjmp3` buffers it first invokes
+  the buffer's `UnwindFunc` (`__CxxLongjmpUnwind`), which unwinds the
+  registrations above the setjmp frame through `kernel32_longjmpUnwind`:
+  EH3 `__finally` scopes and C++ destructor actions run innermost first,
+  and the setjmp frame itself stays live with its saved trylevel restored.
+  Plain `_setjmp` buffers (no cookie) skip the unwind entirely. The capture
+  reads the innermost thunk link slots at `_setjmp3` time; the landing
+  discards host frames to the innermost link, so a `longjmp` issued from a
+  different host-call depth than the matching `_setjmp3` still lands on the
+  current depth's link record. 64-bit guests still abort in `longjmp`.
 
 ### MSVC structured exceptions (`_except_handler3`, PE32)
 

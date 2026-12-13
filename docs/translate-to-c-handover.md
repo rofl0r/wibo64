@@ -150,9 +150,10 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   XMM/MXCSR.
 - Frames discarded by an unwind or longjmp do not return through host code, so
   host locks held in that span can stay held.
-- 32-bit `longjmp` does not run unwind handlers for skipped frames, and the
-  current capture/landing only works when setjmp and longjmp are reached at
-  the same host-call depth. 64-bit `longjmp` aborts.
+- 32-bit `longjmp` runs unwind handlers for skipped frames only for
+  `_setjmp3` buffers (via `__CxxLongjmpUnwind`); plain `_setjmp` buffers land
+  directly. Capture/landing still effectively assumes matching host-call
+  depth. 64-bit `longjmp` aborts.
 - `AddVectoredExceptionHandler` is a stub, and the unhandled path skips VEH
   and `__try`/`__except` chains before running the top-level filter.
   `RtlCaptureContext` for 32-bit guests is unsupported and exits.
