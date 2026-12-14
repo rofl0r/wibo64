@@ -6484,7 +6484,7 @@ void *WINAPI msvcrt___delayLoadHelper(void *descriptor, void **iatEntry) {
 	return delayBindOne(desc, image, false, iatEntry);
 }
 
-void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry, unsigned char *nativeHandled) {
+static void *delayLoadHelper2Native(void *descriptor, void **iatEntry, unsigned char *nativeHandled) {
 	HOST_CONTEXT_GUARD();
 	if (nativeHandled) {
 		*nativeHandled = 1;
@@ -6497,6 +6497,19 @@ void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry, unsign
 	return delayBindOne(desc, image, false, iatEntry);
 #endif
 }
+
+// The public name: PE32+ guests call the 3-arg native form; the VC7
+// PE32 import library binds the 2-arg form (delayhlp.cpp). Both bind
+// identically; the 2-arg form has no NativeHandled out-parameter.
+#if defined(WIBO_GUEST64)
+void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry, unsigned char *nativeHandled) {
+	return delayLoadHelper2Native(descriptor, iatEntry, nativeHandled);
+}
+#else
+void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry) {
+	return delayLoadHelper2Native(descriptor, iatEntry, NULL);
+}
+#endif
 
 // Unload support (__FUnloadDelayLoadedDLL/2) needs the caller image
 // delay directory walk; the helpers report no unload found. First-call

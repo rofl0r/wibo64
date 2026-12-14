@@ -369,7 +369,13 @@ void WINAPI msvcrt___CxxLongjmpUnwind(void *buf);
 // Delay-load helpers. __delayLoadHelper (VC6 pointer descriptor, PE32) and
 // __delayLoadHelper2 (VC7+ RVA descriptor, both widths). See dll/msvcrt.c.
 void *WINAPI msvcrt___delayLoadHelper(void *descriptor, void **iatEntry);
+#if defined(WIBO_GUEST64)
+// PE32+ native form (descriptor, iatEntry, nativeHandled).
 void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry, unsigned char *nativeHandled);
+#else
+// VC7 PE32 import library binds the 2-arg form (descriptor, iatEntry).
+void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry);
+#endif
 int WINAPI msvcrt___FUnloadDelayLoadedDLL(const char *dllName);
 int WINAPI msvcrt___FUnloadDelayLoadedDLL2(const char *dllName);
 int WINAPI msvcrt___HrLoadAllImportsForDll(const char *dllName);
