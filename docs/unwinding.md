@@ -302,20 +302,26 @@ redistributable copy, run side-by-side under wibo) and the Wine CRT:
 - A `SIG_IGN` disposition continues execution for every mapped signal
   (SIGSEGV, SIGILL, SIGFPE), exactly as in the MS CRT. Resuming a faulting
   instruction refaults there and takes the same path again. `SIG_DFL`
-  continues the search. The signal-name subcode mapping follows the MS
+  falls through to `UnhandledExceptionFilter` (which itself
+  continues the search when no top-level filter is installed). The
+  signal-name subcode mapping follows the MS
   table: divide by zero 0x83, denormal 0x82, invalid operation 0x81,
   overflow 0x84, stack check 0x8a, inexact 0x86, underflow 0x85.
-- `_XcptFilter` dispatches on the `ExceptionRecord` code inside the
-  pointers argument and ignores its own first argument. A NULL pointers
-  argument faults, as in the MS CRT. A NULL `ExceptionRecord` falls
-  through to `UnhandledExceptionFilter`.
+- `_XcptFilter` dispatches on its first argument and ignores the record
+  code inside the pointers argument, as in the genuine MSVC 6.0 and 7.1
+  binaries (side-by-side probes). Wine dispatches on the record code
+  instead; wibo follows Microsoft, so mismatched-argument calls differ
+  from Wine (fixture cases 31, 34, and 35 pin this and fail under Wine).
+  A NULL pointers argument faults, as in the MS CRT. A NULL
+  `ExceptionRecord` still dispatches on the first argument. With no
+  signal table entry, or with `SIG_DFL`, the filter falls through to
+  `UnhandledExceptionFilter`.
 - `__CppXcptFilter` runs only when its first argument is the C++ code
   (0xE06D7363); any other value continues the search without dispatching.
-  With the C++ code it defers to `_XcptFilter`. The genuine MSVC 6.0
-  `msvcrt.dll` has no `__CppXcptFilter` export (added in VC7, where Wine
-  bodies match 32-bit and 64-bit); the gate above follows the Wine
-  disassembly and mismatched-argument probes. A C++ record code passes
-  through in both filters because it has no signal mapping.
+  With the C++ code it defers to `_XcptFilter` with that same code, which
+  has no signal table entry, so it never dispatches. The genuine MSVC 6.0
+  `msvcrt.dll` has no `__CppXcptFilter` export (added in VC7); the genuine
+  MSVCR71.DLL gate matches the behavior above directly.
 
 ## Win64 guests (PE32+, wibo64 on x86_64)
 

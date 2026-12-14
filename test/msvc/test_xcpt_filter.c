@@ -80,21 +80,21 @@ int main(void)
 
 	/* __CppXcptFilter runs only when its first argument is the C++ code;
 	 * any other value continues the search without dispatching. With the
-	 * C++ code it defers to _XcptFilter, which dispatches on the record
-	 * code inside ptr and ignores its own first argument (Wine CRT
-	 * disassembly, 32-bit and 64-bit bodies match, plus mismatched-
-	 * argument probes): a C++ record passes through, an AV record
-	 * dispatches, and _XcptFilter dispatches whatever its first argument
-	 * is. With a non-C++ first argument __CppXcptFilter never dispatches,
-	 * even when the record code matches. */
+	 * C++ code it defers to _XcptFilter with that same code, which has no
+	 * signal table entry, so it never dispatches either. _XcptFilter
+	 * itself dispatches on its first argument, ignoring the record code
+	 * (verified against genuine MSVC 6.0 and 7.1 binaries; Wine reads the
+	 * record instead). With a non-C++ first argument __CppXcptFilter
+	 * never dispatches, even when the record code matches. */
 	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
 	g_calls = 0;
 	rec.ExceptionCode = 0xE06D7363UL;
 	if (__CppXcptFilter(0xE06D7363UL, &ep) != 0 || g_calls != 0)
 		return 30;
 	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
+	g_calls = 0;
 	rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-	if (__CppXcptFilter(0xE06D7363UL, &ep) != -1 || g_calls != 1)
+	if (__CppXcptFilter(0xE06D7363UL, &ep) != 0 || g_calls != 0)
 		return 31;
 	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
 	g_calls = 0;
@@ -108,8 +108,14 @@ int main(void)
 	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
 	g_calls = 0;
 	rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-	if (_XcptFilter(0xE06D7363UL, &ep) != -1 || g_calls != 1)
+	if (_XcptFilter(0xE06D7363UL, &ep) != 0 || g_calls != 0)
 		return 34;
+	/* First argument wins over the record code in both directions. */
+	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
+	g_calls = 0;
+	rec.ExceptionCode = 0xE06D7363UL;
+	if (_XcptFilter(EXCEPTION_ACCESS_VIOLATION, &ep) != -1 || g_calls != 1)
+		return 35;
 
 	/* Codes without a handler mapping continue the search. */
 	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
@@ -118,9 +124,11 @@ int main(void)
 	if (_XcptFilter(rec.ExceptionCode, &ep) != 0 || g_calls != 0)
 		return 40;
 
-	/* A missing record continues the search. */
+	/* A missing record still dispatches on the first argument. */
 	ep.ExceptionRecord = NULL;
-	if (_XcptFilter(EXCEPTION_ACCESS_VIOLATION, &ep) != 0)
+	signal(SIGSEGV, (void (__cdecl *)(int))segvHandler);
+	g_calls = 0;
+	if (_XcptFilter(EXCEPTION_ACCESS_VIOLATION, &ep) != -1 || g_calls != 1)
 		return 41;
 	ep.ExceptionRecord = &rec;
 

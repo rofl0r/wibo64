@@ -4584,7 +4584,9 @@ static int dispatchSignal(EXCEPTION_POINTERS *ep, int sig, int subcode) {
 	int slot = sigSlot(sig);
 	MSVCRT_SIGHANDLER handler = g_sigHandlers[slot];
 	if (handler == MSVCRT_SIG_DFL) {
-		return EXCEPTION_CONTINUE_SEARCH;
+		// No signal table entry or SIG_DFL: the MS CRT falls through to
+		// UnhandledExceptionFilter with the pointers block as-is.
+		return (int)UnhandledExceptionFilter(ep);
 	}
 	if (handler == MSVCRT_SIG_IGN) {
 		// The MS CRT resumes for every mapped signal, including AV and
@@ -4602,26 +4604,19 @@ static int dispatchSignal(EXCEPTION_POINTERS *ep, int sig, int subcode) {
 	return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-static int xcptFilter(void *ptr) {
+// Dispatches on the first-argument code, as the genuine MS CRT does
+// (verified against MSVC 6.0 and 7.1 binaries side-by-side): the record
+// inside ptr is never read for the mapping, only passed through to the
+// handler cell. A NULL pointers argument faults dereferencing it, as in
+// the MS CRT. A NULL ExceptionRecord dispatches normally on ex; the
+// UnhandledExceptionFilter fallthrough runs only when ex has no signal
+// table entry or the handler slot is SIG_DFL.
+static int xcptFilter(NTSTATUS ex, void *ptr) {
 	EXCEPTION_POINTERS *ep = ptr;
-	// A NULL pointers argument faults in the MS CRT (verified against a
-	// genuine MSVC 6.0 msvcrt.dll); keep the dereference so guest code
-	// passing NULL sees the same fault, not a silent search. A NULL
-	// ExceptionRecord inside a valid pointers block dispatches on the
-	// first argument instead: verified, _XcptFilter(AV, {NULL}) runs the
-	// SIGSEGV handler and returns -1.
 	if (!ep) {
 		(void)*(volatile unsigned char *)NULL;
 	}
-	if (!ep->ExceptionRecord) {
-		// The MS CRT falls through to UnhandledExceptionFilter here, not
-		// to a signal dispatch: with no top-level filter installed it
-		// returns that call's search result. A registered top-level
-		// filter receives the pointers block as-is.
-		return (int)UnhandledExceptionFilter(ep);
-	}
-	const EXCEPTION_RECORD *record = fromGuestPtr(ep->ExceptionRecord);
-	NTSTATUS code = (NTSTATUS)record->ExceptionCode;
+	NTSTATUS code = ex;
 	switch (code) {
 	case STATUS_ACCESS_VIOLATION:
 		return dispatchSignal(ep, MSVCRT_SIG_SEGV, 0);
@@ -4637,35 +4632,31 @@ static int xcptFilter(void *ptr) {
 	case STATUS_FLOAT_UNDERFLOW:
 		return dispatchSignal(ep, MSVCRT_SIG_FPE, fpeSubcode(code));
 	default:
-		return EXCEPTION_CONTINUE_SEARCH;
+		return (int)UnhandledExceptionFilter(ep);
 	}
 }
 
 int CDECL msvcrt__XcptFilter(NTSTATUS ex, void *ptr) {
 	HOST_CONTEXT_GUARD();
-	(void)ex;
-	return xcptFilter(ptr);
+	return xcptFilter(ex, ptr);
 }
 
 // __CppXcptFilter runs only for the C++ exception code passed as its
 // first argument; anything else continues the search without dispatching.
-// With the C++ code it defers to _XcptFilter, which dispatches on the
-// record code inside ptr and ignores its own first argument. The genuine
-// MSVC 6.0 msvcrt.dll (Office 2000 redist) has no __CppXcptFilter export;
-// it was added in VC7, where the Wine 32-bit and 64-bit bodies match and
-// mismatched-argument probes confirm: __CppXcptFilter(AV) never
-// dispatches, __CppXcptFilter(Cxx, AV-record) dispatches SIGSEGV, and a
-// C++ record code passes through in both filters (no signal mapping).
-// The _XcptFilter body it defers to is verified against that genuine
-// MSVC 6.0 binary: dispositions, the float subcode table, the NULL-record
-// fallthrough to UnhandledExceptionFilter, and the NULL-pointers fault
-// all match (see xcptFilter and dispatchSignal above).
+// With the C++ code it defers to _XcptFilter with that same code, so the
+// deferral never dispatches to a signal handler (the C++ code has no
+// signal table entry). The genuine MSVC 6.0 msvcrt.dll (Office 2000
+// redist) has no __CppXcptFilter export; it was added in VC7. The genuine
+// MSVCR71.DLL gate and _XcptFilter body are verified directly: the gate
+// compares the first argument against 0xe06d7363 and tail-calls
+// _XcptFilter, otherwise returns search. Wine's 32-bit and 64-bit bodies
+// invert the gate sense but defer the same way.
 int CDECL msvcrt___CppXcptFilter(NTSTATUS ex, void *ptr) {
 	HOST_CONTEXT_GUARD();
 	if ((uint32_t)ex != kCxxExceptionCode) {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
-	return xcptFilter(ptr);
+	return xcptFilter(ex, ptr);
 }
 
 void **CDECL msvcrt___pxcptinfoptrs(void) {
