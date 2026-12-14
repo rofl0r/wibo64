@@ -68,10 +68,11 @@ for c in test_*.c test_*.cpp; do
 	*) tool CL.EXE /nologo /c "$c" ;;
 	esac
 	delayload=""
-	if [ "$name" = "test_delayload" ]; then
-		delayload="/DELAYLOAD:delayed_dll.dll"
-	fi
-	if [ "$name" = "test_delayload" ]; then
+	case "$name" in
+	test_delayload) delayload="/DELAYLOAD:delayed_dll.dll" ;;
+	test_delayload_unload) delayload="/DELAYLOAD:delayed_dll.dll /DELAY:UNLOAD" ;;
+	esac
+	if [ "$name" = "test_delayload" ] || [ "$name" = "test_delayload_unload" ]; then
 		tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry $delayload "/OUT:$name.exe" \
 			"$name.obj" entry.obj except_list.obj delayed_dll.lib kernel32.lib msvcrt.lib
 	else

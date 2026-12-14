@@ -2,4 +2,5 @@ LIBRARY delayed_dll.dll
 EXPORTS
     add_numbers@8
     get_magic@0
+    get_counts@8
     no_such_proc@0

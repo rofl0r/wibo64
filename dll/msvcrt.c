@@ -6356,24 +6356,27 @@ typedef struct {
 
 static const char *delayDllName(const WiboDelayDescriptor *desc, Executable *image);
 
-// Reads one thunk slot. PE32+ slots are 8 bytes but delay values on the
-// paths here fit in 32 bits (RVAs, ordinals); names are read as RVAs.
-static uint32_t delayThunkRead(const void *slot, bool is64) {
+// Reads one thunk slot. PE32+ slots are 8 bytes and can hold a full
+// 64-bit VA (bound IAT copies) or a 32-bit RVA zero-extended (INT).
+// Keep all 64 bits: the value itself decides ordinal vs name below.
+static uint64_t delayThunkRead(const void *slot, bool is64) {
 	if (is64) {
 		uint64_t v;
 		memcpy(&v, slot, sizeof(v));
-		return (uint32_t)v;
+		return v;
 	}
-	return *(const uint32_t *)slot;
+	uint32_t v;
+	memcpy(&v, slot, sizeof(v));
+	return v;
 }
 
-static void delayThunkWrite(void *slot, bool is64, uint32_t value) {
+static void delayThunkWrite(void *slot, bool is64, uint64_t value) {
 	if (is64) {
-		uint64_t v = value;
-		memcpy(slot, &v, sizeof(v));
+		memcpy(slot, &value, sizeof(value));
 		return;
 	}
-	*(uint32_t *)slot = value;
+	uint32_t narrow = (uint32_t)value;
+	memcpy(slot, &narrow, sizeof(narrow));
 }
 
 // Finds the image that owns a descriptor pointer (for RVA resolution).
@@ -6473,7 +6476,7 @@ static void *delayBindOne(WiboDelayDescriptor *desc, Executable *image, bool is6
 		return info.procAddress;
 	}
 	info.procAddress = func;
-	delayThunkWrite(iatEntry, is64, (uint32_t)(uintptr_t)func);
+	delayThunkWrite(iatEntry, is64, (uint64_t)(uintptr_t)func);
 	return func;
 }
 
@@ -6484,11 +6487,11 @@ void *WINAPI msvcrt___delayLoadHelper(void *descriptor, void **iatEntry) {
 	return delayBindOne(desc, image, false, iatEntry);
 }
 
-static void *delayLoadHelper2Native(void *descriptor, void **iatEntry, unsigned char *nativeHandled) {
+// Public name on both widths: (descriptor, iatEntry). delayimp.lib's
+// __delayLoadHelper2 has exactly these two arguments on x64 as well
+// (verified by disassembling a delay-linked thunk: only rcx/rdx set).
+void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry) {
 	HOST_CONTEXT_GUARD();
-	if (nativeHandled) {
-		*nativeHandled = 1;
-	}
 	WiboDelayDescriptor *desc = (WiboDelayDescriptor *)descriptor;
 	Executable *image = delayImageFor(descriptor);
 #if defined(WIBO_GUEST64)
@@ -6498,43 +6501,128 @@ static void *delayLoadHelper2Native(void *descriptor, void **iatEntry, unsigned 
 #endif
 }
 
-// The public name: PE32+ guests call the 3-arg native form; the VC7
-// PE32 import library binds the 2-arg form (delayhlp.cpp). Both bind
-// identically; the 2-arg form has no NativeHandled out-parameter.
-#if defined(WIBO_GUEST64)
-void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry, unsigned char *nativeHandled) {
-	return delayLoadHelper2Native(descriptor, iatEntry, nativeHandled);
+// Delay directory walk shared by snap-load and unload. The caller
+// image is the main module image (delay helpers run in the calling
+// guest image; multi-image guests bind through their own descriptors
+// on first call, and snap/unload target the main image like
+// delayhlp.cpp's __ImageBase scan).
+static Executable *delayCallerImage(void) {
+	if (wibo_mainModule) {
+		return wibo_mainModule->executable;
+	}
+	return NULL;
 }
-#else
-void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry) {
-	return delayLoadHelper2Native(descriptor, iatEntry, NULL);
-}
-#endif
 
-// Unload support (__FUnloadDelayLoadedDLL/2) needs the caller image
-// delay directory walk; the helpers report no unload found. First-call
-// binding (the common path) is complete above.
+static const void *delayField(const WiboDelayDescriptor *desc, Executable *image, uint32_t field) {
+	if (desc->attributes & 1) {
+		return Executable_fromRVA(image, field);
+	}
+	return (const void *)(uintptr_t)field;
+}
+
+// Finds the descriptor for dllName (case-sensitive, as in delayhlp.cpp)
+// in image's delay directory. Returns NULL when absent.
+static WiboDelayDescriptor *delayFindDescriptor(Executable *image, const char *dllName) {
+	if (!image || !image->delayImportDirectoryRVA || !dllName) {
+		return NULL;
+	}
+	WiboDelayDescriptor *desc = (WiboDelayDescriptor *)Executable_fromRVA(image, image->delayImportDirectoryRVA);
+	for (;; desc++) {
+		if (desc->name == 0 && desc->importAddressTable == 0 && desc->importNameTable == 0 &&
+			desc->moduleHandle == 0) {
+			return NULL;
+		}
+		const char *name = delayDllName(desc, image);
+		if (name && strcmp(name, dllName) == 0) {
+			return desc;
+		}
+	}
+}
+
+// Number of IAT slots for a descriptor (INT entries before the zero).
+static size_t delaySlotCount(const WiboDelayDescriptor *desc, Executable *image, bool is64) {
+	const void *intBase = delayField(desc, image, desc->importNameTable);
+	size_t slotSize = is64 ? sizeof(uint64_t) : sizeof(uint32_t);
+	size_t count = 0;
+	while (delayThunkRead((const unsigned char *)intBase + count * slotSize, is64) != 0) {
+		count++;
+		if (count > 65536) {
+			break;
+		}
+	}
+	return count;
+}
+
+static bool delayUnloadDescriptor(WiboDelayDescriptor *desc, Executable *image, bool is64) {
+	if (!desc->unloadInformationTable) {
+		return false;
+	}
+	void *moduleSlot = (void *)delayField(desc, image, desc->moduleHandle);
+	HMODULE module = moduleSlot ? *(HMODULE *)moduleSlot : (HMODULE)0;
+	if (!module) {
+		return false;
+	}
+	void *iatBase = (void *)delayField(desc, image, desc->importAddressTable);
+	const void *unloadBase = delayField(desc, image, desc->unloadInformationTable);
+	size_t slotSize = is64 ? sizeof(uint64_t) : sizeof(uint32_t);
+	size_t count = delaySlotCount(desc, image, is64);
+	for (size_t i = 0; i < count; i++) {
+		uint64_t value = delayThunkRead((const unsigned char *)unloadBase + i * slotSize, is64);
+		delayThunkWrite((unsigned char *)iatBase + i * slotSize, is64, value);
+	}
+	if (moduleSlot) {
+		memset(moduleSlot, 0, sizeof(HMODULE));
+	}
+	FreeLibrary(module);
+	return true;
+}
+
+static int delayUnloadByName(const char *dllName) {
+	Executable *image = delayCallerImage();
+	WiboDelayDescriptor *desc = delayFindDescriptor(image, dllName);
+	if (!desc) {
+		return 0;
+	}
+#if defined(WIBO_GUEST64)
+	return delayUnloadDescriptor(desc, image, true) ? 1 : 0;
+#else
+	return delayUnloadDescriptor(desc, image, false) ? 1 : 0;
+#endif
+}
+
+// Unload resets IAT slots from the unload IAT and frees the library.
+// The PE mapping stays resident in wibo (see docs); DllMain detach
+// runs through FreeLibrary and the next delay call rebinds.
 int WINAPI msvcrt___FUnloadDelayLoadedDLL(const char *dllName) {
 	HOST_CONTEXT_GUARD();
-	(void)dllName;
-	return 0;
+	return delayUnloadByName(dllName);
 }
 
 int WINAPI msvcrt___FUnloadDelayLoadedDLL2(const char *dllName) {
 	HOST_CONTEXT_GUARD();
-	(void)dllName;
-	return 0;
+	return delayUnloadByName(dllName);
 }
-
 
 int WINAPI msvcrt___HrLoadAllImportsForDll(const char *dllName) {
 	HOST_CONTEXT_GUARD();
-	(void)dllName;
-	// Binding every delay import of the calling image needs an image walk;
-	// report not-found for now. First-call binding covers normal use.
-	kernel32_setLastError(ERROR_MOD_NOT_FOUND);
-	// HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) without the winerror macro set.
-	return (int)(0x80070000u | ERROR_MOD_NOT_FOUND);
+	Executable *image = delayCallerImage();
+	WiboDelayDescriptor *desc = delayFindDescriptor(image, dllName);
+	if (!desc) {
+		kernel32_setLastError(ERROR_MOD_NOT_FOUND);
+		return (int)(0x80070000u | ERROR_MOD_NOT_FOUND);
+	}
+#if defined(WIBO_GUEST64)
+	const bool is64 = true;
+#else
+	const bool is64 = false;
+#endif
+	void *iatBase = (void *)delayField(desc, image, desc->importAddressTable);
+	size_t slotSize = is64 ? sizeof(uint64_t) : sizeof(uint32_t);
+	size_t count = delaySlotCount(desc, image, is64);
+	for (size_t i = 0; i < count; i++) {
+		delayBindOne(desc, image, is64, (unsigned char *)iatBase + i * slotSize);
+	}
+	return 0;
 }
 
 void WINAPI msvcrt___CxxLongjmpUnwind(void *buf) {

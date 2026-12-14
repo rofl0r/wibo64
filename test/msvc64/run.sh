@@ -67,7 +67,7 @@ export WINEDEBUG=-all
 : "${WINEPREFIX:=/tmp/winepfx64}"
 export WINEPREFIX
 
-cp "$src"/entry.c "$src"/test_*.c "$work"/
+cp "$src"/entry.c "$src"/test_*.c "$src"/delayed64_dll.c "$work"/ 2>/dev/null || true
 cp "$src"/test_*.cpp "$work"/ 2>/dev/null || true
 cp "$src"/../test_assert.h "$work"/
 cp "$defs/kernel32.def" "$defs/msvcrt.def" "$work"/
@@ -83,6 +83,23 @@ wine_tool CL.EXE /nologo /EHsc /D_NO_CRT_STDIO_INLINE \
 	"/I$(winpath "$sdkinc/um")" \
 	"/I$(winpath "$sdkinc/shared")" /c entry.c
 
+# Helper DLL for test_delayload64.c.
+if [ -f delayed64_dll.c ]; then
+	wine_tool CL.EXE /nologo /EHsc /D_NO_CRT_STDIO_INLINE \
+		"/I$(winpath "$inc")" \
+		"/I$(winpath "$sdkinc/ucrt")" \
+		"/I$(winpath "$sdkinc/um")" \
+		"/I$(winpath "$sdkinc/shared")" /c delayed64_dll.c
+	wine_tool LINK.EXE /nologo /DLL /OUT:delayed64_dll.dll delayed64_dll.obj kernel32.lib msvcrt.lib \
+		"/LIBPATH:$(winpath "$root/VC/Tools/MSVC/$ver/lib/x64")" \
+		"/LIBPATH:$(winpath "$sdklib/ucrt/x64")" \
+		"/LIBPATH:$(winpath "$sdklib/um/x64")" /NODEFAULTLIB:kernel32.lib \
+		"$(winpath "$sdklib/um/x64")\\kernel32.Lib" \
+		"$(winpath "$sdklib/um/x64")\\User32.Lib"
+	# Import lib for the delay fixture comes from the DLL itself via
+	# LINK output (delayed64_dll.lib beside the DLL).
+fi
+
 fail=0
 for c in test_*.c; do
 	name=${c%.*}
@@ -91,8 +108,13 @@ for c in test_*.c; do
 		"/I$(winpath "$sdkinc/ucrt")" \
 		"/I$(winpath "$sdkinc/um")" \
 		"/I$(winpath "$sdkinc/shared")" /c "$c"
-	wine_tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:$name.exe" \
-		"$name.obj" entry.obj msvcrt.lib kernel32.lib
+	if [ "$name" = "test_delayload64" ]; then
+		wine_tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry /DELAYLOAD:delayed64_dll.dll /DELAY:UNLOAD \
+			"/OUT:$name.exe" "$name.obj" entry.obj delayed64_dll.lib msvcrt.lib kernel32.lib
+	else
+		wine_tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:$name.exe" \
+			"$name.obj" entry.obj msvcrt.lib kernel32.lib
+	fi
 	if "$wibo" "./$name.exe"; then
 		echo "[  OK  ] msvc64.$name"
 	else
