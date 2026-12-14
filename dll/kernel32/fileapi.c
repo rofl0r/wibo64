@@ -49,6 +49,78 @@ static const uint32_t kFileWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE
 static const uint32_t kDirectoryWriteMask =
 	FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
 
+// NT sharing rules, checked between an existing open and a new open of
+// the same file. A new open conflicts when the existing handle did not
+// share the access the new open needs, or when the new open does not
+// share an access the existing handle holds. Delete conflicts unless
+// every existing open shares delete. Returns false on conflict.
+static bool shareConflict(uint32_t existingAccess, uint32_t existingShare, uint32_t newAccess,
+						  uint32_t newShare) {
+	bool newReads = (newAccess & kFileReadMask) != 0;
+	bool newWrites = (newAccess & kFileWriteMask) != 0;
+	bool oldReads = (existingAccess & kFileReadMask) != 0;
+	bool oldWrites = (existingAccess & kFileWriteMask) != 0;
+	if (newReads && !(existingShare & FILE_SHARE_READ)) {
+		return true;
+	}
+	if (newWrites && !(existingShare & FILE_SHARE_WRITE)) {
+		return true;
+	}
+	if (oldReads && !(newShare & FILE_SHARE_READ)) {
+		return true;
+	}
+	if (oldWrites && !(newShare & FILE_SHARE_WRITE)) {
+		return true;
+	}
+	return false;
+}
+
+// True when any open handle for the canonical path blocks the new open.
+// Existing handles contribute their granted access (from the handle
+// table) and their recorded share mask, mirroring the kernel check.
+static bool shareBlockedByExisting(const char *canonicalPath, uint32_t newAccess, uint32_t newShare) {
+	Handles *handles = wibo_handles();
+	pthread_rwlock_rdlock(&handles->m);
+	bool blocked = false;
+	for (size_t i = 0; i < handles->mSlots.len && !blocked; i++) {
+		Handles_Entry *e = &handles->mSlots.data[i];
+		if (!e->obj || !(e->obj->flags & Of_FsObject)) {
+			continue;
+		}
+		FsObject *fs = (FsObject *)e->obj;
+		if (!fs->canonicalPath || strcmp(fs->canonicalPath, canonicalPath) != 0) {
+			continue;
+		}
+		if (shareConflict(e->meta.grantedAccess, fs->shareAccess, newAccess, newShare)) {
+			blocked = true;
+		}
+	}
+	pthread_rwlock_unlock(&handles->m);
+	return blocked;
+}
+
+// True when canonicalPath is open without FILE_SHARE_DELETE on some handle.
+static bool deleteBlockedByExisting(const char *canonicalPath) {
+	Handles *handles = wibo_handles();
+	pthread_rwlock_rdlock(&handles->m);
+	bool blocked = false;
+	for (size_t i = 0; i < handles->mSlots.len && !blocked; i++) {
+		Handles_Entry *e = &handles->mSlots.data[i];
+		if (!e->obj || !(e->obj->flags & Of_FsObject)) {
+			continue;
+		}
+		FsObject *fs = (FsObject *)e->obj;
+		if (!fs->canonicalPath || strcmp(fs->canonicalPath, canonicalPath) != 0) {
+			continue;
+		}
+		if (!(fs->shareAccess & FILE_SHARE_DELETE)) {
+			blocked = true;
+		}
+	}
+	pthread_rwlock_unlock(&handles->m);
+	return blocked;
+}
+
 static const size_t kNoFilePart = SIZE_MAX;
 
 static struct timespec accessTimespec(const struct stat *st) {
@@ -1239,7 +1311,6 @@ static HANDLE createFileOnHostPath(LPCSTR lpFileName, const char *hostPathStr, D
 		return INVALID_HANDLE_VALUE;
 	}
 
-	// TODO: verify share mode against existing opens
 
 	bool allowCreate = false;
 	bool truncateExisting = false;
@@ -1307,6 +1378,17 @@ static HANDLE createFileOnHostPath(LPCSTR lpFileName, const char *hostPathStr, D
 		kernel32_setLastError(ERROR_ACCESS_DENIED);
 		DEBUG_LOG("-> ERROR_ACCESS_DENIED: denied mask 0x%x\n", normalized.deniedMask);
 		return INVALID_HANDLE_VALUE;
+	}
+
+	{
+		char *canonicalForShare = files_canonicalPath(hostPathStr);
+		bool blocked = canonicalForShare && shareBlockedByExisting(canonicalForShare, normalized.grantedMask, dwShareMode);
+		free(canonicalForShare);
+		if (blocked) {
+			kernel32_setLastError(ERROR_SHARING_VIOLATION);
+			DEBUG_LOG("-> ERROR_SHARING_VIOLATION (share mode)\n");
+			return INVALID_HANDLE_VALUE;
+		}
 	}
 
 	bool wantsRead = wibo_access_containsAny(normalized.grantedMask, isDirectory ? kDirectoryReadMask : kFileReadMask) ||
@@ -1473,6 +1555,16 @@ BOOL WINAPI DeleteFileA(LPCSTR lpFileName) {
 	}
 	char *path = files_pathFromWindows(lpFileName);
 	DEBUG_LOG("DeleteFileA(%s) -> %s\n", lpFileName, path);
+	{
+		char *canonical = files_canonicalPath(path);
+		bool blocked = canonical && deleteBlockedByExisting(canonical);
+		free(canonical);
+		if (blocked) {
+			kernel32_setLastError(ERROR_SHARING_VIOLATION);
+			free(path);
+			return FALSE;
+		}
+	}
 	if (unlink(path) != 0) {
 		kernel32_setLastErrorFromErrno();
 		free(path);
