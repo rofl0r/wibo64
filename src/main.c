@@ -70,14 +70,21 @@ void wibo_destroyTib(TEB *tibPtr) {
 	wibo_heap_guestFree(tibPtr);
 }
 
-void wibo_initializeTibStackInfo(TEB *tibPtr) {
+// Guest stack reservation for a thread. Windows rounds the reserve size
+// up to the 64 KiB allocation granularity and keeps one guard page below
+// StackLimit. wibo reserves exactly that here; the host pthread stack is
+// sized separately in CreateThread and is never below 64 KiB (see there).
+void wibo_initializeTibStackInfoSized(TEB *tibPtr, size_t stackSizeBytes) {
 	if (!tibPtr) {
 		return;
+	}
+	if (stackSizeBytes == 0) {
+		stackSizeBytes = 1 * 1024 * 1024;
 	}
 	// Allocate a stack for the thread in the guest address space (below 2GB)
 	void *guestLimit = NULL;
 	void *guestBase = NULL;
-	if (!wibo_heap_reserveGuestStack(1 * 1024 * 1024, &guestLimit, &guestBase)) {
+	if (!wibo_heap_reserveGuestStack(stackSizeBytes, &guestLimit, &guestBase)) {
 		fprintf(stderr, "Failed to reserve guest stack\n");
 		abort();
 	}
@@ -88,6 +95,10 @@ void wibo_initializeTibStackInfo(TEB *tibPtr) {
 	tibPtr->CurrentStackPointer = (char *)guestBase - kGuestStackTopHeadroom;
 	DEBUG_LOG("initializeTibStackInfo: using guest stack base=%p limit=%p\n", (void *)(uintptr_t)tibPtr->Tib.StackBase,
 			  (void *)(uintptr_t)tibPtr->Tib.StackLimit);
+}
+
+void wibo_initializeTibStackInfo(TEB *tibPtr) {
+	wibo_initializeTibStackInfoSized(tibPtr, 0);
 }
 
 bool wibo_installTibForCurrentThread(TEB *tibPtr) {

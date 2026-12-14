@@ -158,6 +158,9 @@ struct ThreadObject {
 	DWORD exitCode;
 	unsigned int suspendCount;
 	TEB *tib;
+	// Guest stack reservation requested at CreateThread (0 = default 1 MiB).
+	// Carried to the trampoline so the TIB StackBase/StackLimit match it.
+	size_t guestStackSize;
 };
 
 static inline void ThreadObject_free(ThreadObject *self) {

@@ -37,6 +37,7 @@ extern PEB *wibo_processPeb;
 TEB *wibo_allocateTib(void);
 void wibo_destroyTib(TEB *tib);
 void wibo_initializeTibStackInfo(TEB *tib);
+void wibo_initializeTibStackInfoSized(TEB *tib, size_t stackSizeBytes);
 bool wibo_installTibForCurrentThread(TEB *tib);
 void wibo_uninstallTebForCurrentThread(void);
 

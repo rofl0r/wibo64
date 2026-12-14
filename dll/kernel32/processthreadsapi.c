@@ -111,6 +111,7 @@ typedef struct {
 	ThreadObject *obj;
 	LPTHREAD_START_ROUTINE entry;
 	LPVOID userData;
+	size_t guestStackSize;
 } ThreadStartData;
 
 static void threadCleanup(ThreadObject *obj) {
@@ -141,7 +142,7 @@ static void *threadTrampoline(void *param) {
 
 	// Install TIB
 	TEB *threadTib = wibo_allocateTib();
-	wibo_initializeTibStackInfo(threadTib);
+	wibo_initializeTibStackInfoSized(threadTib, data.guestStackSize);
 	if (!wibo_installTibForCurrentThread(threadTib)) {
 		fprintf(stderr, "!!! Failed to install TIB for new thread\n");
 		wibo_destroyTib(threadTib);
@@ -522,14 +523,50 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwSt
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-	if (dwStackSize != 0) {
+	// Windows semantics (Thread Stack Size): without
+	// STACK_SIZE_PARAM_IS_A_RESERVATION, dwStackSize is the initially
+	// committed size (rounded to a page); the reserve stays the image
+	// default (1 MiB) unless the commit meets or exceeds it, in which
+	// case the reserve grows to the next MiB multiple. With the flag,
+	// dwStackSize is the reserve. Guest addresses and host stacks are
+	// separate in wibo: the guest TIB reservation follows the Windows
+	// reserve rule, while the host pthread stack is sized for host
+	// libc depth and is never below 64 KiB (musl allows 4 KiB, glibc
+	// needs more headroom; deep libc calls overflow small stacks that
+	// Windows code survives).
+	{
+		const size_t kDefaultReserve = 1 * 1024 * 1024;
+		const size_t kAllocGranularity = 64 * 1024;
+		const size_t kHostStackFloor = 64 * 1024;
+		size_t guestReserve = kDefaultReserve;
+		size_t hostStack = 0;
+		if (dwStackSize != 0) {
+			size_t want = (size_t)dwStackSize;
+			if ((dwCreationFlags & STACK_SIZE_PARAM_IS_A_RESERVATION) != 0) {
+				guestReserve = (want + kAllocGranularity - 1) & ~(kAllocGranularity - 1);
+			} else if (want >= kDefaultReserve) {
+				guestReserve = (want + kDefaultReserve - 1) & ~(kDefaultReserve - 1);
+			}
+			hostStack = want;
 #ifdef PTHREAD_STACK_MIN
-		if (dwStackSize < (SIZE_T)PTHREAD_STACK_MIN) {
-			dwStackSize = (SIZE_T)PTHREAD_STACK_MIN;
-		}
+			if (hostStack < (size_t)PTHREAD_STACK_MIN) {
+				hostStack = (size_t)PTHREAD_STACK_MIN;
+			}
 #endif
-		// TODO: should we just ignore this?
-		pthread_attr_setstacksize(&attr, dwStackSize);
+			if (hostStack < kHostStackFloor) {
+				hostStack = kHostStackFloor;
+			}
+			// Guest code also runs on the host stack through thunks.
+			// Keep at least the guest reserve on the host side when it
+			// is small, so host frames do not overflow before guest
+			// frames hit the guest guard.
+			if (hostStack < guestReserve && guestReserve <= 4 * 1024 * 1024) {
+				hostStack = guestReserve;
+			}
+			pthread_attr_setstacksize(&attr, hostStack);
+		}
+		obj->guestStackSize = guestReserve;
+		startData->guestStackSize = guestReserve;
 	}
 
 	int rc = pthread_create(&obj->thread, &attr, threadTrampoline, startData);
