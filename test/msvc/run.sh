@@ -42,6 +42,7 @@ export LIB
 LIB=$(winpath "$work")
 
 cp "$src"/entry.c "$src"/test_*.c "$src"/test_*.cpp "$work"/
+cp "$src"/delayed_dll.c "$src"/delayed_dll.def "$src"/delayed3.def "$work"/ 2>/dev/null || true
 cd "$work"
 
 for lib in kernel32 msvcrt; do
@@ -51,6 +52,14 @@ done
 tool CL.EXE /nologo /c entry.c
 python3 "$src/make_except_list.py" except_list.obj
 
+# Helper DLL for test_delayload.c.
+if [ -f delayed_dll.c ]; then
+	tool CL.EXE /nologo /c delayed_dll.c
+	tool LINK.EXE /nologo /DLL /NODEFAULTLIB /ENTRY:_DllMainCRTStartup@12 \
+		/OUT:delayed_dll.dll delayed_dll.obj /DEF:delayed_dll.def kernel32.lib msvcrt.lib
+	tool LIB.EXE /nologo /MACHINE:X86 /DEF:delayed3.def /OUT:delayed_dll.lib
+fi
+
 fail=0
 for c in test_*.c test_*.cpp; do
 	name=${c%.*}
@@ -58,8 +67,17 @@ for c in test_*.c test_*.cpp; do
 	*.cpp) tool CL.EXE /nologo /GX /GR /c "$c" ;;
 	*) tool CL.EXE /nologo /c "$c" ;;
 	esac
-	tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:$name.exe" \
-		"$name.obj" entry.obj except_list.obj msvcrt.lib kernel32.lib
+	delayload=""
+	if [ "$name" = "test_delayload" ]; then
+		delayload="/DELAYLOAD:delayed_dll.dll"
+	fi
+	if [ "$name" = "test_delayload" ]; then
+		tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry $delayload "/OUT:$name.exe" \
+			"$name.obj" entry.obj except_list.obj delayed_dll.lib kernel32.lib msvcrt.lib
+	else
+		tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:$name.exe" \
+			"$name.obj" entry.obj except_list.obj msvcrt.lib kernel32.lib
+	fi
 	if "$wibo" "./$name.exe"; then
 		echo "[  OK  ] msvc.$name"
 	else

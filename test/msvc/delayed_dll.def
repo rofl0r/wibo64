@@ -1,0 +1,4 @@
+LIBRARY delayed_dll.dll
+EXPORTS
+    add_numbers=_add_numbers@8
+    get_magic=_get_magic@0

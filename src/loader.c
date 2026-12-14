@@ -931,43 +931,11 @@ bool Executable_resolveImports(Executable *self) {
 		++dir;
 	}
 
-	// TODO: actual delay loading from __delayLoadHelper2
-	// if (delayImportDirectoryRVA) {
-	// 	DEBUG_LOG("Processing delay import table at RVA %x\n", delayImportDirectoryRVA);
-	// 	PEDelayImportDescriptor *delay = Executable_fromRVA(self, delayImportDirectoryRVA);
-	// 	while (delay && delay->name) {
-	// 		char *dllName = Executable_fromRVA(self, delay->name);
-	// 		DEBUG_LOG("Delay DLL Name: %s\n", dllName);
-	// 		uint32_t *lookupTable = Executable_fromRVA(self, delay->importNameTable);
-	// 		uint32_t *addressTable = Executable_fromRVA(self, delay->importAddressTable);
-	// 		ModuleInfo *module = wibo_loadModule(dllName);
-	// 		while (*lookupTable) {
-	// 			uint32_t lookup = *lookupTable;
-	// 			if (lookup & 0x80000000) {
-	// 				uint16_t ordinal = lookup & 0xFFFF;
-	// 				DEBUG_LOG("  Ordinal: %d (IAT=%p)\n", ordinal, addressTable);
-	// 				void *func = module ? wibo_resolveFuncByOrdinal(module, ordinal)
-	// 									: wibo_resolveMissingImportByOrdinal(dllName, ordinal);
-	// 				*addressTable = (uint32_t)(uintptr_t)func;
-	// 			} else {
-	// 				PEHintNameTableEntry *hintName = Executable_fromRVA(self, lookup);
-	// 				DEBUG_LOG("  Name: %s\n", hintName->name);
-	// 				void *func = module ? wibo_resolveFuncByName(module, hintName->name)
-	// 									: wibo_resolveMissingImportByName(dllName, hintName->name);
-	// 				*addressTable = (uint32_t)(uintptr_t)func;
-	// 			}
-	// 			++lookupTable;
-	// 			++addressTable;
-	// 		}
-	// 		if (delay->moduleHandle) {
-	// 			HMODULE *moduleSlot = Executable_fromRVA(self, delay->moduleHandle);
-	// 			if (moduleSlot) {
-	// 				*moduleSlot = module;
-	// 			}
-	// 		}
-	// 		++delay;
-	// 	}
-	// }
-
+	// Delay-load imports stay unbound: their IAT entries still hold the
+	// INT values (hint/name RVAs or ordinals). The guest delay-load
+	// helper (__delayLoadHelper / __delayLoadHelper2 in msvcrt) binds
+	// each slot on first call through LoadLibrary/GetProcAddress.
+	// Loading the DLL here would also run its DllMain at startup, which
+	// delay loading exists to defer.
 	return finishImportResolution(self);
 }

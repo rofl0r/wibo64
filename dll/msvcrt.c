@@ -9,6 +9,7 @@
 #include "kernel32/errhandlingapi.h"
 #include "kernel32/handleapi.h"
 #include "kernel32/internal.h"
+#include "kernel32/libloaderapi.h"
 #include "kernel32/processthreadsapi.h"
 #include "kernel32/synchapi.h"
 #include "modules.h"
@@ -6314,6 +6315,215 @@ void CDECL msvcrt__seh_longjmp_unwind(void *context, void *coef) {
 // by the guest intrinsic as an extra _setjmp3 argument) and jb->tryLevel is
 // that frame's saved trylevel. Frames above the target unwind through the
 // registration chain; the target frame itself unwinds to its saved state.
+// Delay-load helpers. The loader leaves delay IAT slots holding their INT
+// values (hint/name RVAs or ordinals). These helpers bind on first call:
+// load the DLL, resolve the named/ordinal import, store it in the IAT slot
+// and return it. VC6 descriptors (PE32, __delayLoadHelper) carry pointers;
+// VC7+ descriptors (__delayLoadHelper2) carry RVAs relative to the image
+// holding the descriptor. The 2-form helper also reports through
+// NativeHandled that the native (here: this) implementation handled the
+// call. Failure raises the VC++ delay-load exception (0xC06D007E module,
+// 0xC06D007F procedure) with the DelayLoadInfo pointer as its sole
+// argument, matching DELAYHLP.CPP; a handler that continues execution
+// resumes here and the helper returns pfnCur (still 0 unless fixed up).
+typedef struct {
+	uint32_t attributes;
+	uint32_t name;
+	uint32_t moduleHandle;
+	uint32_t importAddressTable;
+	uint32_t importNameTable;
+	uint32_t boundImportAddressTable;
+	uint32_t unloadInformationTable;
+	uint32_t timeStamp;
+} WiboDelayDescriptor;
+
+typedef struct {
+	uint32_t size;
+	const void *descriptor;
+	void **iatEntry;
+	const char *dllName;
+	struct {
+		int byName;
+		union {
+			const char *procName;
+			uint32_t ordinal;
+		};
+	} proc;
+	void *moduleHandle;
+	void *procAddress;
+	uint32_t lastError;
+} WiboDelayLoadInfo;
+
+static const char *delayDllName(const WiboDelayDescriptor *desc, Executable *image);
+
+// Reads one thunk slot. PE32+ slots are 8 bytes but delay values on the
+// paths here fit in 32 bits (RVAs, ordinals); names are read as RVAs.
+static uint32_t delayThunkRead(const void *slot, bool is64) {
+	if (is64) {
+		uint64_t v;
+		memcpy(&v, slot, sizeof(v));
+		return (uint32_t)v;
+	}
+	return *(const uint32_t *)slot;
+}
+
+static void delayThunkWrite(void *slot, bool is64, uint32_t value) {
+	if (is64) {
+		uint64_t v = value;
+		memcpy(slot, &v, sizeof(v));
+		return;
+	}
+	*(uint32_t *)slot = value;
+}
+
+// Finds the image that owns a descriptor pointer (for RVA resolution).
+static Executable *delayImageFor(const void *descriptor) {
+	ModuleInfo *info = wibo_moduleInfoFromAddress((void *)descriptor);
+	if (!info) {
+		return NULL;
+	}
+	return info->executable;
+}
+
+static const char *delayDllName(const WiboDelayDescriptor *desc, Executable *image) {
+	if (desc->attributes & 1) {
+		return (const char *)Executable_fromRVA(image, desc->name);
+	}
+	return (const char *)(uintptr_t)desc->name;
+}
+
+// Binds one IAT slot. Returns the resolved address, or NULL after raising
+// the delay-load exception (a continuing handler leaves info->procAddress
+// as the result, still 0 unless it fixed the slot up).
+static void *delayBindOne(WiboDelayDescriptor *desc, Executable *image, bool is64, void *iatEntry) {
+	const char *dllName = delayDllName(desc, image);
+	const void *intBase = (desc->attributes & 1) ? Executable_fromRVA(image, desc->importNameTable)
+												 : (const void *)(uintptr_t)desc->importNameTable;
+	const void *iatBase = (desc->attributes & 1) ? Executable_fromRVA(image, desc->importAddressTable)
+												 : (const void *)(uintptr_t)desc->importAddressTable;
+	size_t slotSize = is64 ? sizeof(uint64_t) : sizeof(uint32_t);
+	size_t index = (size_t)((const unsigned char *)iatEntry - (const unsigned char *)iatBase) / slotSize;
+	uint64_t intValue = delayThunkRead((const unsigned char *)intBase + index * slotSize, is64);
+	bool byOrdinal = (intValue & (is64 ? (UINT64_C(1) << 63) : 0x80000000ull)) != 0;
+	uint32_t ordinal = (uint32_t)(intValue & 0xFFFF);
+	const char *procName = NULL;
+	if (!byOrdinal) {
+		uint32_t nameRva = (uint32_t)intValue;
+		const unsigned char *namePtr = (desc->attributes & 1)
+										   ? (const unsigned char *)Executable_fromRVA(image, nameRva)
+										   : (const unsigned char *)(uintptr_t)nameRva;
+		// Hint/name entry: u16 hint, then the name.
+		procName = (const char *)(namePtr + sizeof(uint16_t));
+	}
+
+	WiboDelayLoadInfo info;
+	memset(&info, 0, sizeof(info));
+	info.size = sizeof(info);
+	info.descriptor = desc;
+	info.iatEntry = (void **)iatEntry;
+	info.dllName = dllName;
+	info.proc.byName = !byOrdinal;
+	info.proc.procName = procName;
+	info.proc.ordinal = ordinal;
+
+	void *moduleSlot = (desc->attributes & 1) ? Executable_fromRVA(image, desc->moduleHandle)
+											  : (void *)(uintptr_t)desc->moduleHandle;
+	HMODULE module = *(HMODULE *)moduleSlot;
+	if (!module) {
+		module = LoadLibraryA(dllName);
+		if (!module) {
+			info.lastError = kernel32_getLastError();
+			info.moduleHandle = NULL;
+			ULONG_PTR arg = (ULONG_PTR)(uintptr_t)&info;
+			RaiseException(0xC06D007E, 0, 1, &arg);
+			return info.procAddress;
+		}
+		*(HMODULE *)moduleSlot = module;
+	}
+	info.moduleHandle = (void *)(uintptr_t)module;
+
+	void *func;
+	if (byOrdinal) {
+		func = GetProcAddress(module, (LPCSTR)(uintptr_t)ordinal);
+	} else {
+		// The INT name is what LINK recorded (decorated on PE32); the
+		// DLL export may keep or drop the suffix. Try recorded first,
+		// then stripped, the order the loader uses for external DLLs.
+		// Resolve through the module table directly: procName points
+		// into guest memory, which host string helpers read fine, and
+		// the thunked GetProcAddress would re-read it as a guest arg.
+		ModuleInfo *modInfo = wibo_moduleInfoFromHandle(module);
+		func = wibo_findExportByName(modInfo, procName);
+		if (!func) {
+			const char *fix = strrchr(procName, '@');
+			if (fix && fix != procName && fix[1] && strspn(fix + 1, "0123456789") == strlen(fix + 1)) {
+				char *trimmed = xstrndup(procName, (size_t)(fix - procName));
+				func = wibo_findExportByName(modInfo, trimmed);
+				free(trimmed);
+			}
+		}
+		if (!func) {
+			kernel32_setLastError(ERROR_PROC_NOT_FOUND);
+		}
+	}
+	if (!func) {
+		info.lastError = kernel32_getLastError();
+		ULONG_PTR arg = (ULONG_PTR)(uintptr_t)&info;
+		RaiseException(0xC06D007F, 0, 1, &arg);
+		return info.procAddress;
+	}
+	info.procAddress = func;
+	delayThunkWrite(iatEntry, is64, (uint32_t)(uintptr_t)func);
+	return func;
+}
+
+void *WINAPI msvcrt___delayLoadHelper(void *descriptor, void **iatEntry) {
+	HOST_CONTEXT_GUARD();
+	WiboDelayDescriptor *desc = (WiboDelayDescriptor *)descriptor;
+	Executable *image = delayImageFor(descriptor);
+	return delayBindOne(desc, image, false, iatEntry);
+}
+
+void *WINAPI msvcrt___delayLoadHelper2(void *descriptor, void **iatEntry, unsigned char *nativeHandled) {
+	HOST_CONTEXT_GUARD();
+	if (nativeHandled) {
+		*nativeHandled = 1;
+	}
+	WiboDelayDescriptor *desc = (WiboDelayDescriptor *)descriptor;
+	Executable *image = delayImageFor(descriptor);
+#if defined(WIBO_GUEST64)
+	return delayBindOne(desc, image, true, iatEntry);
+#else
+	return delayBindOne(desc, image, false, iatEntry);
+#endif
+}
+
+// Unload support (__FUnloadDelayLoadedDLL/2) needs the caller image
+// delay directory walk; the helpers report no unload found. First-call
+// binding (the common path) is complete above.
+int WINAPI msvcrt___FUnloadDelayLoadedDLL(const char *dllName) {
+	HOST_CONTEXT_GUARD();
+	(void)dllName;
+	return 0;
+}
+
+int WINAPI msvcrt___FUnloadDelayLoadedDLL2(const char *dllName) {
+	HOST_CONTEXT_GUARD();
+	(void)dllName;
+	return 0;
+}
+
+
+int WINAPI msvcrt___HrLoadAllImportsForDll(const char *dllName) {
+	HOST_CONTEXT_GUARD();
+	(void)dllName;
+	// Binding every delay import of the calling image needs an image walk;
+	// report not-found for now. First-call binding covers normal use.
+	kernel32_setLastError(ERROR_MOD_NOT_FOUND);
+	// HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) without the winerror macro set.
+	return (int)(0x80070000u | ERROR_MOD_NOT_FOUND);
+}
+
 void WINAPI msvcrt___CxxLongjmpUnwind(void *buf) {
 	HOST_CONTEXT_GUARD();
 #if defined(WIBO_GUEST64)
