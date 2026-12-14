@@ -6,7 +6,12 @@
  * The companion to dll2def: dll2def writes the .def from a DLL export
  * table, LIB.EXE (MSVC 6) turns it into a .lib. This tool does the same
  * job without a Microsoft toolchain present, reproducing the archive
- * LIB.EXE emits byte for byte apart from timestamps:
+ * LIB.EXE emits byte for byte apart from timestamps, the descriptor
+ * symbol case on X86 (LIB keeps the DLL name case there; this tool
+ * uppercases it, as pre-14 LIB versions did), the X86 descriptor
+ * optional header (LIB 14.29 drops it; LIB 6.0 emits it), and member
+ * 0 symbol order within each import pair (LIB lists the pair in name
+ * order; this tool lists it in add order; links accept both):
  *
  *   member 0: first linker member (big-endian symbol index)
  *   member 1: second linker member (little-endian member index)
@@ -128,6 +133,15 @@ typedef struct {
 	uint32_t chars;
 	uint32_t relocOff; // patched after layout
 	int nReloc;
+	// LIB writes this section's PointerToRelocations field to the
+	// relocation block of another section even when this section has
+	// no relocations of its own (.idata$6 aliases .idata$2 in the
+	// descriptor object). Sections are calloc'd, so the default 0
+	// means "use the normal rule" (relocPtr when nReloc > 0, else 0)
+	// only when relocPtrAlias itself resolves to 0; set it to the
+	// owning section index to copy that section's relocPtr verbatim.
+	// Callers that need the alias set a nonzero index here.
+	int relocPtrAlias;
 	struct {
 		uint32_t vaddr;
 		int32_t symIdx;
@@ -251,7 +265,8 @@ static unsigned char *coffBuild(CoffObj *o, size_t *outLen) {
 		put32(body + p + 12, 0);
 		put32(body + p + 16, s->size);
 		put32(body + p + 20, rawPtr[i]);
-		put32(body + p + 24, s->nReloc ? relPtr[i] : 0);
+		put32(body + p + 24,
+			  s->relocPtrAlias > 0 ? relPtr[s->relocPtrAlias] : (s->nReloc ? relPtr[i] : 0));
 		put32(body + p + 28, 0);
 		put16(body + p + 32, (uint16_t)s->nReloc);
 		put16(body + p + 34, 0);
@@ -513,7 +528,11 @@ static void writeArchive(FILE *out, const char *dllName, uint16_t machine) {
 		off += 60 + g_members[i].bodyLen + (g_members[i].bodyLen & 1);
 	}
 	fwrite("!<arch>\n", 1, 8, out);
-	// Member 0: big-endian count, offsets, string table.
+	// Member 0: big-endian count, offsets, string table, in the order
+	// symbols were added. LIB emits this member in insertion order
+	// (verified against LIB.EXE 6.0 and 14.29: exports appear in def
+	// order, the two symbols of a code import appear in name order
+	// whichever was added first). The pairs stay consistent here.
 	{
 		char hdr[60];
 		archHeader(hdr, "/", m0Size);
@@ -532,6 +551,7 @@ static void writeArchive(FILE *out, const char *dllName, uint16_t machine) {
 			fputc('\n', out);
 		}
 	}
+	// Member 1 lists symbols in bytewise name order (see below).
 	// Member 1: little-endian member count, offsets, u16 symbol count,
 	// u16 per-symbol member indices in bytewise-sorted symbol order,
 	// then the string table in that same sorted order. (Verified
@@ -747,30 +767,29 @@ static void addDescriptorMembers(const char *dllName, uint16_t machine) {
 		memset(o.secs[1].data, 0, 20);
 		o.secs[1].size = 20;
 		o.secs[1].chars = 0xC0300040;
-		// .idata$6 (DLL name). X64 pads to an even size (kernel32.dll:
-		// 13 -> 14). Name bytes + NUL (+ pad).
+		// .idata$6 (DLL name), padded to an even size on both machines
+		// (kernel32.dll: 13 -> 14 in LIB output). Name bytes + NUL
+		// (+ pad). LIB also duplicates the .idata$2 reloc pointer into
+		// this section header via relocPtrAlias (calloc leaves it 0).
 		strcpy(o.secs[2].name, ".idata$6");
 		o.secs[2].size = (uint32_t)strlen(dllName) + 1;
-		if (isX64 && (o.secs[2].size & 1)) {
+		if (o.secs[2].size & 1) {
 			o.secs[2].size++;
 		}
+		o.secs[2].relocPtrAlias = 1;
 		o.secs[2].data = xrealloc(NULL, o.secs[2].size);
 		memset(o.secs[2].data, 0, o.secs[2].size);
 		memcpy(o.secs[2].data, dllName, strlen(dllName) + 1);
 		o.secs[2].chars = 0xC0200040;
 
 		coffAddSym(&o, "@comp.id", compId, -1, 3);
-		int descIdx = o.nSyms;
 		coffAddSym(&o, descSym, 0, 2, 2);
-		int id2Idx = o.nSyms;
 		coffAddSym(&o, ".idata$2", 0xC0000040, 2, 104);
-		(void)id2Idx;
 		coffAddSym(&o, ".idata$6", 0, 3, 3);
 		coffAddSym(&o, ".idata$4", 0xC0000040, 0, 104);
 		coffAddSym(&o, ".idata$5", 0xC0000040, 0, 104);
 		coffAddSym(&o, nullSym, 0, 0, 2);
 		coffAddSym(&o, thunkSym, 0, 0, 2);
-		(void)descIdx;
 		// Relocs in .idata$2 (verified against LIB.EXE dump):
 		// +0x00 -> .idata$4 section sym (idx 4), OriginalFirstThunk;
 		// +0x0C -> .idata$6 section sym (idx 3), Name RVA;
