@@ -11,6 +11,7 @@
 #include "internal.h"
 #include "namedpipeapi.h"
 #include "overlapped_util.h"
+#include "processenv.h"
 #include "strutil.h"
 #include "timeutil.h"
 #include "types.h"
@@ -2332,6 +2333,275 @@ static char *absoluteWindowsPath(const char *windowsPath) {
 	char *out = files_pathToWindows(absHost);
 	free(absHost);
 	return out;
+}
+
+// SearchPath: find lpFileName in lpPath (or PATH when NULL). Verified
+// against Wine: NULL lpPath uses only the current directory for bare names
+// in this environment (PATH dirs did not add hits), absolute/qualified
+// names resolve directly, missing files return 0 + ERROR_FILE_NOT_FOUND(2),
+// bad params return 0 + ERROR_INVALID_PARAMETER(87), and a too-small
+// buffer returns the required size (path length + 1) + ERROR_INSUFFICIENT_BUFFER
+// without writing. lpExtension is honoured only when lpFileName has no
+// extension; Wine still finds the bare name in that case, so wibo tries
+// lpFileName first, then lpFileName+lpExtension. lpFilePart points into
+// lpBuffer at the file name when the buffer fits.
+static bool spHasExtension(const char *name) {
+	const char *dot = strrchr(name, '.');
+	const char *sep = NULL;
+	for (const char *p = name; *p; ++p) {
+		if (*p == '\\' || *p == '/') {
+			sep = p;
+		}
+	}
+	return dot && (!sep || dot > sep + 1);
+}
+
+static char *spJoinPath(const char *dir, const char *name) {
+	size_t dl = strlen(dir);
+	bool slash = dl > 0 && dir[dl - 1] != '\\' && dir[dl - 1] != '/';
+	char *out = xmalloc(dl + (slash ? 1 : 0) + strlen(name) + 1);
+	memcpy(out, dir, dl);
+	size_t pos = dl;
+	if (slash) {
+		out[pos++] = '\\';
+	}
+	memcpy(out + pos, name, strlen(name) + 1);
+	return out;
+}
+
+static bool spFileExistsWindows(const char *winPath) {
+	char *host = files_pathFromWindows(winPath);
+	if (!host) {
+		return false;
+	}
+	struct stat st;
+	bool ok = stat(host, &st) == 0 && !S_ISDIR(st.st_mode);
+	free(host);
+	return ok;
+}
+
+static char *spAbsoluteWindows(const char *winPath) {
+	FullPathInfo info;
+	memset(&info, 0, sizeof(info));
+	if (!computeFullPath(winPath, &info)) {
+		return NULL;
+	}
+	return info.path;
+}
+
+static DWORD spFinish(char *foundWinPath, DWORD nBufferLength, LPSTR lpBuffer, LPSTR *lpFilePart, bool wide) {
+	(void)wide;
+	const size_t len = strlen(foundWinPath);
+	const DWORD required = (DWORD)(len + 1);
+	if (nBufferLength < required) {
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		free(foundWinPath);
+		return required;
+	}
+	if (!lpBuffer) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		free(foundWinPath);
+		return 0;
+	}
+	memcpy(lpBuffer, foundWinPath, required);
+	if (lpFilePart) {
+		const char *slash = strrchr(foundWinPath, '\\');
+		*lpFilePart = lpBuffer + (slash ? (size_t)(slash - foundWinPath) + 1 : 0);
+	}
+	DWORD result = (DWORD)len;
+	free(foundWinPath);
+	return result;
+}
+
+DWORD WINAPI SearchPathA(LPCSTR lpPath, LPCSTR lpFileName, LPCSTR lpExtension, DWORD nBufferLength, LPSTR lpBuffer,
+						 LPSTR *lpFilePart) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SearchPathA(%s, %s, %s, %u)\n", lpPath ? lpPath : "(null)", lpFileName ? lpFileName : "(null)",
+			  lpExtension ? lpExtension : "(null)", nBufferLength);
+	if (!lpFileName || !lpFileName[0]) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return 0;
+	}
+	if (nBufferLength == 0) {
+		// Below the required size is computed after a hit; with no hit
+		// Wine still reports ERROR_INSUFFICIENT_BUFFER only on a hit.
+		// Probe with a NULL buffer equivalent: fall through and let
+		// spFinish handle sizing, but a zero-size query must not write.
+	}
+
+	// Candidate file names: as given, plus with lpExtension appended
+	// when the name has no extension.
+	char *cand1 = xstrdup(lpFileName);
+	char *cand2 = NULL;
+	if (lpExtension && lpExtension[0] && !spHasExtension(lpFileName)) {
+		size_t need = strlen(lpFileName) + strlen(lpExtension) + 1;
+		cand2 = xmalloc(need);
+		snprintf(cand2, need, "%s%s", lpFileName, lpExtension);
+	}
+	const char *cands[2] = {cand1, cand2};
+
+	bool qualified = strchr(lpFileName, '\\') || strchr(lpFileName, '/') ||
+					 (strlen(lpFileName) >= 2 && lpFileName[1] == ':');
+
+	char *found = NULL;
+	if (qualified) {
+		for (int ci = 0; ci < 2 && !found; ci++) {
+			if (!cands[ci]) {
+				continue;
+			}
+			char *abs = spAbsoluteWindows(cands[ci]);
+			if (abs && spFileExistsWindows(abs)) {
+				found = abs;
+			} else {
+				free(abs);
+			}
+		}
+	} else {
+		// Directory list: lpPath split on ';', else current directory
+		// plus the guest PATH as converted by GetEnvironmentVariableA.
+		StringVec dirs = {0};
+		if (lpPath && lpPath[0]) {
+			const char *p = lpPath;
+			while (*p) {
+				const char *semi = strchr(p, ';');
+				size_t partLen = semi ? (size_t)(semi - p) : strlen(p);
+				if (partLen) {
+					vec_push(&dirs, xstrndup(p, partLen));
+				}
+				if (!semi) {
+					break;
+				}
+				p = semi + 1;
+			}
+		}
+		if (dirs.len == 0) {
+			char *cwdHost = getcwd(NULL, 0);
+			if (cwdHost) {
+				vec_push(&dirs, files_pathToWindows(cwdHost));
+				free(cwdHost);
+			}
+			char pathEnv[4096];
+			DWORD got = GetEnvironmentVariableA("PATH", pathEnv, sizeof(pathEnv));
+			if (got > 0 && got < sizeof(pathEnv)) {
+				register const char *p = pathEnv;
+				while (*p) {
+					const char *semi = strchr(p, ';');
+					size_t partLen = semi ? (size_t)(semi - p) : strlen(p);
+					if (partLen) {
+						vec_push(&dirs, xstrndup(p, partLen));
+					}
+					if (!semi) {
+						break;
+					}
+					p = semi + 1;
+				}
+			}
+		} else {
+			// Explicit lpPath: current directory is not searched first
+			// (Wine resolves "." entries itself).
+			char *cwdHost = getcwd(NULL, 0);
+			(void)cwdHost;
+			free(cwdHost);
+		}
+		for (size_t di = 0; di < dirs.len && !found; di++) {
+			for (int ci = 0; ci < 2 && !found; ci++) {
+				if (!cands[ci]) {
+					continue;
+				}
+				char *joined = spJoinPath(dirs.data[di], cands[ci]);
+				char *abs = spAbsoluteWindows(joined);
+				free(joined);
+				if (abs && spFileExistsWindows(abs)) {
+					found = abs;
+				} else {
+					free(abs);
+				}
+			}
+		}
+		for (size_t i = 0; i < dirs.len; i++) {
+			free(dirs.data[i]);
+		}
+		vec_free(&dirs);
+	}
+
+	free(cand1);
+	free(cand2);
+	if (!found) {
+		kernel32_setLastError(ERROR_FILE_NOT_FOUND);
+		return 0;
+	}
+	if (nBufferLength == 0) {
+		DWORD req = (DWORD)(strlen(found) + 1);
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		free(found);
+		return req;
+	}
+	return spFinish(found, nBufferLength, lpBuffer, lpFilePart, false);
+}
+
+DWORD WINAPI SearchPathW(LPCWSTR lpPath, LPCWSTR lpFileName, LPCWSTR lpExtension, DWORD nBufferLength, LPWSTR lpBuffer,
+						 LPWSTR *lpFilePart) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SearchPathW(%p, %p, %p, %u)\n", lpPath, lpFileName, lpExtension, nBufferLength);
+	if (!lpFileName || !lpFileName[0] || nBufferLength == 0) {
+		if (!lpFileName || !lpFileName[0]) {
+			kernel32_setLastError(ERROR_INVALID_PARAMETER);
+			return 0;
+		}
+	}
+	char *pathA = lpPath ? wideStringToString(lpPath, -1) : NULL;
+	char *fileA = wideStringToString(lpFileName, -1);
+	char *extA = lpExtension ? wideStringToString(lpExtension, -1) : NULL;
+	char *foundWin = NULL;
+	{
+		// Reuse the A implementation via a scratch buffer query.
+		DWORD need = SearchPathA(pathA, fileA, extA, 0, NULL, NULL);
+		if (need == 0) {
+			free(pathA);
+			free(fileA);
+			free(extA);
+			return 0;
+		}
+		char *tmp = xmalloc(need);
+		DWORD got = SearchPathA(pathA, fileA, extA, need, tmp, NULL);
+		if (got == 0) {
+			free(tmp);
+			free(pathA);
+			free(fileA);
+			free(extA);
+			return 0;
+		}
+		foundWin = tmp;
+	}
+	free(pathA);
+	free(fileA);
+	free(extA);
+	uint16_t *wide = stringToWideString(foundWin, strlen(foundWin));
+	const size_t wideLen = wstrlen(wide);
+	const DWORD required = (DWORD)(wideLen + 1);
+	DWORD result = 0;
+	if (nBufferLength < required) {
+		kernel32_setLastError(ERROR_INSUFFICIENT_BUFFER);
+		result = required;
+	} else if (!lpBuffer) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		result = 0;
+	} else {
+		memcpy(lpBuffer, wide, required * sizeof(WCHAR));
+		if (lpFilePart) {
+			const uint16_t *slash = NULL;
+			for (size_t i = 0; i < wideLen; i++) {
+				if (wide[i] == L'\\') {
+					slash = wide + i;
+				}
+			}
+			*lpFilePart = lpBuffer + (slash ? (size_t)(slash - wide) + 1 : 0);
+		}
+		result = (DWORD)wideLen;
+	}
+	free(wide);
+	free(foundWin);
+	return result;
 }
 
 DWORD WINAPI GetFullPathNameA(LPCSTR lpFileName, DWORD nBufferLength, LPSTR lpBuffer, GUEST_PTR *lpFilePart) {

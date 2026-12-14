@@ -27,6 +27,13 @@ static DWORD_PTR computeSystemProcessorMask(unsigned int cpuCount) {
 	return mask == 0 ? 1 : mask;
 }
 
+// Both return the same SYSTEM_INFO on the native arch (verified under
+// Wine: identical structs on x64). WOW64 distinction never arises here
+// because guests already match the host width.
+void WINAPI GetNativeSystemInfo(LPSYSTEM_INFO lpSystemInfo) {
+	GetSystemInfo(lpSystemInfo);
+}
+
 void WINAPI GetSystemInfo(LPSYSTEM_INFO lpSystemInfo) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("GetSystemInfo(%p)\n", lpSystemInfo);

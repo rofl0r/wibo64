@@ -4,6 +4,7 @@
 #include "entry_trampolines.h"
 #include "files.h"
 #include "heap.h"
+#include "kernel32/heapapi.h"
 #include "kernel32/internal.h"
 #include "modules.h"
 #include "processes.h"
@@ -497,6 +498,11 @@ int main(int argc, char **argv) {
 	wibo_argc = (int)guestArgs.len;
 
 	wibo_initializeModuleRegistry();
+
+	// Create the process heap before loading any guest DLL. Wine DLLs read
+	// the handle from the PEB directly (see PEB.ProcessHeap in types.h)
+	// instead of calling GetProcessHeap(), so lazy creation is too late.
+	GetProcessHeap();
 
 	FILE *f = wibo_openImage(resolvedGuestPath);
 	if (!f) {

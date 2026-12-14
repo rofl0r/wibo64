@@ -950,6 +950,16 @@ ModuleInfo *wibo_moduleInfoFromHandle(HMODULE module) {
 	ModuleRegistry *reg = lockRegistry();
 	ModuleHandleSearch search = {module, NULL};
 	hashmap_foreach(reg->modulesByKey, findModuleByHandleCallback, &search);
+	if (!search.result) {
+		// Datafile modules live only in g_allModules (never keyed).
+		for (size_t i = 0; i < g_allModules.len; ++i) {
+			ModuleInfo *info = g_allModules.data[i];
+			if (info && info->handle == module) {
+				search.result = info;
+				break;
+			}
+		}
+	}
 	unlockRegistry();
 	return search.result;
 }
@@ -1511,6 +1521,15 @@ typedef struct {
 	ModuleRegistry *reg;
 	DWORD diskError;
 	bool locked;
+	// LoadLibraryEx dwFlags. Resource-only bits (AS_DATAFILE 0x2,
+	// AS_IMAGE_RESOURCE 0x20, AS_DATAFILE_EXCLUSIVE 0x40) map the image
+	// read-only with no relocations, imports, TLS, or DllMain. cl.exe
+	// passes 0x3c = 0x20|0x10|0x08|0x04, i.e. AS_IMAGE_RESOURCE plus
+	// altered-search-path and ignore-code-authz bits, to load clui.dll
+	// purely for its resources. Resource-only loads skip the relocation
+	// gate in loader.c because exec=false there. DONT_RESOLVE (0x1)
+	// maps executable but skips import resolution and DllMain.
+	unsigned int exFlags;
 } LoadContext;
 
 static void loadLock(LoadContext *ctx) {
@@ -1533,6 +1552,8 @@ static ModuleInfo *findAliasInMap(hashmap *map, const char *alias) {
 
 static ModuleInfo *tryLoadExternal(LoadContext *ctx, const char *path) {
 	ModuleRegistry *reg = ctx->reg;
+	const bool resourceOnly = (ctx->exFlags & WIBO_LOAD_RESOURCE_ONLY_MASK) != 0;
+	const bool dontResolve = resourceOnly || (ctx->exFlags & WIBO_LOAD_DONT_RESOLVE_REFS) != 0;
 	char *key = storageKeyForPath(path);
 	size_t keyLen = strlen(key);
 
@@ -1540,13 +1561,30 @@ static ModuleInfo *tryLoadExternal(LoadContext *ctx, const char *path) {
 	if (hashmap_find(reg->modulesByKey, key, keyLen, &existingValue)) {
 		ModuleInfo *existing = existingValue;
 		free(key);
-		if (existing->refCount != UINT_MAX) {
-			existing->refCount++;
+		// A datafile handle must not alias a normally loaded module (or
+		// vice versa). Fall through to a fresh map below in that case.
+		if (!resourceOnly && !existing->datafileOnly) {
+			if (existing->refCount != UINT_MAX) {
+				existing->refCount++;
+			}
+			char *canonical = files_canonicalPath(path);
+			registerExternalModuleAliases(reg, ctx->dllName, canonical, existing);
+			free(canonical);
+			return existing;
 		}
-		char *canonical = files_canonicalPath(path);
-		registerExternalModuleAliases(reg, ctx->dllName, canonical, existing);
-		free(canonical);
-		return existing;
+		if (resourceOnly && existing->datafileOnly) {
+			if (existing->refCount != UINT_MAX) {
+				existing->refCount++;
+			}
+			return existing;
+		}
+		// Mismatched kinds share the path key. Resource-only modules are
+		// not keyed (see below), so this only fires for a normal load
+		// racing a datafile load of the same file, which Windows also
+		// keeps apart. Load a second copy under a synthetic key.
+		key = NULL;
+	} else {
+		keyLen = strlen(key);
 	}
 	loadUnlock(ctx);
 
@@ -1561,7 +1599,9 @@ static ModuleInfo *tryLoadExternal(LoadContext *ctx, const char *path) {
 	}
 
 	Executable *executable = Executable_new();
-	if (!Executable_loadPEFile(executable, file, true)) {
+	// Resource-only maps skip relocations entirely (exec=false), so a
+	// relocation-free resource DLL at a wrong base still loads.
+	if (!Executable_loadPEFile(executable, file, !resourceOnly)) {
 		DEBUG_LOG("  loadPE failed for %s\n", path);
 		fclose(file);
 		Executable_free(executable);
@@ -1581,10 +1621,27 @@ static ModuleInfo *tryLoadExternal(LoadContext *ctx, const char *path) {
 	info->resolvedPath = files_canonicalPath(path);
 	info->executable = executable;
 	info->refCount = 1;
+	info->datafileOnly = resourceOnly;
 
-	hashmap_put(reg->modulesByKey, key, keyLen, info);
-	registerExternalModuleAliases(reg, ctx->dllName, info->resolvedPath, info);
-	if (executable->isDll) {
+	if (resourceOnly) {
+		// Keep out of modulesByKey/modulesByAlias: a datafile handle is
+		// invisible to the normal loader, GetModuleHandle, and unload
+		// accounting. wibo_moduleInfoFromHandle finds it via g_allModules.
+		free(key);
+		key = NULL;
+	} else {
+		if (!key) {
+			// Second copy of a path already loaded as datafile (or vice
+			// versa). Key it by handle so modulesByKey stays unique.
+			char buf[64];
+			snprintf(buf, sizeof(buf), "datafile-clash:%zu", (size_t)info->handle);
+			key = xstrdup(buf);
+			keyLen = strlen(key);
+		}
+		hashmap_put(reg->modulesByKey, key, keyLen, info);
+		registerExternalModuleAliases(reg, ctx->dllName, info->resolvedPath, info);
+	}
+	if (executable->isDll && !dontResolve) {
 		loadUnlock(ctx);
 		ensureExportsInitialized(info);
 		if (!Executable_resolveImports(executable)) {
@@ -1634,6 +1691,16 @@ static ModuleInfo *resolveAndLoadExternal(LoadContext *ctx) {
 
 // Expects the registry lock to be held. Returns with the lock held unless it released it before returning.
 static ModuleInfo *loadModuleLocked(LoadContext *ctx) {
+	if ((ctx->exFlags & WIBO_LOAD_RESOURCE_ONLY_MASK) != 0) {
+		// Resource-only loads always map a fresh copy. Windows keeps them
+		// apart from normal loads (even an EXCLUSIVE second load gets a
+		// distinct handle under Wine), and clui.dll needs exactly this.
+		ModuleInfo *external = resolveAndLoadExternal(ctx);
+		if (!external) {
+			kernel32_setLastError(ctx->diskError != ERROR_SUCCESS ? ctx->diskError : ERROR_MOD_NOT_FOUND);
+		}
+		return external;
+	}
 	ModuleRegistry *reg = ctx->reg;
 	ModuleInfo *existing = findByAlias(reg, ctx->alias);
 	if (!existing) {
@@ -1697,9 +1764,10 @@ static ModuleInfo *loadModuleLocked(LoadContext *ctx) {
 	return NULL;
 }
 
-static ModuleInfo *loadModuleInternal(const char *dllName) {
+static ModuleInfo *loadModuleInternalEx(const char *dllName, unsigned int exFlags) {
 	LoadContext ctx = {0};
 	ctx.dllName = dllName;
+	ctx.exFlags = exFlags;
 	ctx.parsed = parseModuleName(dllName);
 	ctx.alias = normalizedBaseKey(&ctx.parsed);
 	ctx.reg = lockRegistry();
@@ -1712,6 +1780,24 @@ static ModuleInfo *loadModuleInternal(const char *dllName) {
 	free(ctx.alias);
 	parsedModuleNameFree(&ctx.parsed);
 	return info;
+}
+
+static ModuleInfo *loadModuleInternal(const char *dllName) {
+	return loadModuleInternalEx(dllName, 0);
+}
+
+ModuleInfo *wibo_loadModuleEx(const char *dllName, unsigned int dwFlags) {
+	if (!dllName || *dllName == '\0') {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return NULL;
+	}
+	DEBUG_LOG("loadModuleEx(%s, %x)\n", dllName, dwFlags);
+	// Resource-only loads never go through the API-set rewrite: cl.exe
+	// loads path-qualified clui.dll files that must map as-is.
+	if ((dwFlags & WIBO_LOAD_RESOURCE_ONLY_MASK) != 0) {
+		return loadModuleInternalEx(dllName, dwFlags);
+	}
+	return wibo_loadModule(dllName);
 }
 
 ModuleInfo *wibo_loadModule(const char *dllName) {
@@ -1750,7 +1836,9 @@ ModuleInfo *wibo_loadModule(const char *dllName) {
 }
 
 void wibo_freeModule(ModuleInfo *info) {
-	if (!info) {
+	if (!info || info->datafileOnly) {
+		// Datafile handles are process-lifetime mappings. FreeLibrary on
+		// them is a no-op under wibo; the image stays mapped.
 		return;
 	}
 	ModuleRegistry *reg = lockRegistry();

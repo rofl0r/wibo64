@@ -6,11 +6,54 @@
 #include "modules.h"
 
 #include <string.h>
+#include <sys/random.h>
+#include <unistd.h>
 
 #define E_INVALIDARG ((HRESULT)0x80070057)
 #define CO_E_CLASSSTRING ((HRESULT)0x800401F3)
 
 static const GUID kGuidNull = {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
+
+// Random GUID (version 4). CoCreateGuid and rpcrt4 UuidCreate share this.
+// Returns 0 on success, E_INVALIDARG for NULL, E_FAIL if entropy fails.
+int ole32_fillRandomGuid(GUID *out) {
+	if (!out) {
+		return (int)E_INVALIDARG;
+	}
+	unsigned char bytes[16];
+	size_t got = 0;
+	while (got < sizeof(bytes)) {
+		ssize_t n = getrandom(bytes + got, sizeof(bytes) - got, 0);
+		if (n <= 0) {
+			FILE *f = fopen("/dev/urandom", "rb");
+			if (!f) {
+				return (int)0x80004005; // E_FAIL
+			}
+			size_t m = fread(bytes + got, 1, sizeof(bytes) - got, f);
+			fclose(f);
+			if (m == 0) {
+				return (int)0x80004005;
+			}
+			got += m;
+			continue;
+		}
+		got += (size_t)n;
+	}
+	bytes[6] = (bytes[6] & 0x0F) | 0x40;
+	bytes[8] = (bytes[8] & 0x3F) | 0x80;
+	memcpy(out, bytes, sizeof(bytes));
+	// GUID fields are big-endian on the wire for Data1..3; memcpy of random
+	// bytes is fine (values are opaque), but keep Data2/Data3 byte order
+	// stable for StringFromGUID2 round-trips by leaving bytes as-is.
+	return 0;
+}
+
+HRESULT WINAPI CoCreateGuid(GUID *pguid) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("CoCreateGuid(%p)\n", pguid);
+	int rc = ole32_fillRandomGuid(pguid);
+	return (HRESULT)rc;
+}
 
 static bool hexDigitValue(uint16_t codeUnit, uint8_t *value) {
 	if (codeUnit >= '0' && codeUnit <= '9') {

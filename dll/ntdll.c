@@ -7,8 +7,11 @@
 #include "files.h"
 #include "handles.h"
 #include "heap.h"
+#include "kernel32/errhandlingapi.h"
 #include "kernel32/fileapi.h"
+#include "kernel32/handleapi.h"
 #include "kernel32/internal.h"
+#include "msvcrt.h"
 #include "kernel32/minwinbase.h"
 #include "kernel32/processthreadsapi.h"
 #include "modules.h"
@@ -17,6 +20,7 @@
 #include "types.h"
 #include "unwind.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -230,6 +234,427 @@ static char *volumeRelativePath(const char *windowsPath) {
 PVOID CDECL ntdll_memset(PVOID dest, int ch, SIZE_T count) {
 	VERBOSE_LOG("ntdll_memset(%p, %i, %zu)\n", dest, ch, count);
 	return memset(dest, ch, count);
+}
+
+// OBJECT_ATTRIBUTES guest offsets (winternl.h):
+//   x64 guest: Length@0 RootDirectory@8 ObjectName@16 Attributes@24
+//   x86 guest: Length@0 RootDirectory@4 ObjectName@8 Attributes@12
+// SecurityDescriptor/SecurityQoS are ignored by wibo.
+static bool oaName(HANDLE rootDir, GUEST_PTR objectName, char **winPathOut) {
+	(void)rootDir;
+	if (!objectName) {
+		return false;
+	}
+	UNICODE_STRING *name = fromGuestPtr(objectName);
+	if (!name->Buffer) {
+		return false;
+	}
+	const uint16_t *buf = fromGuestPtr(name->Buffer);
+	size_t chars = name->Length / sizeof(WCHAR);
+	char *narrow = wideStringToString(buf, (int)chars);
+	// Strip NT volume prefix \??\ (or \??\Z: style) to a Win32 path.
+	const char *p = narrow;
+	if (strncmp(p, "\\??\\", 4) == 0) {
+		p += 4;
+	} else if (strncmp(p, "\\\\?\\", 4) == 0) {
+		p += 4;
+	}
+	*winPathOut = xstrdup(p);
+	free(narrow);
+	return true;
+}
+
+NTSTATUS WINAPI NtCreateFile(HANDLE *FileHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
+							 PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize, ULONG FileAttributes,
+							 ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, ULONG EaBufferLength) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("NtCreateFile(%p, %lx, %p, %p, %p, %lx, %lx, %lu, %lx, %lu) ", (void *)FileHandle,
+			  (unsigned long)DesiredAccess, (void *)ObjectAttributes, (void *)IoStatusBlock,
+			  (void *)AllocationSize, (unsigned long)FileAttributes, (unsigned long)ShareAccess,
+			  (unsigned long)CreateDisposition, (unsigned long)CreateOptions, (unsigned long)EaBufferLength);
+	(void)AllocationSize;
+	(void)EaBufferLength;
+	if (!FileHandle || !ObjectAttributes || !IoStatusBlock) {
+		return STATUS_INVALID_PARAMETER;
+	}
+	*FileHandle = NO_HANDLE;
+	IoStatusBlock->Status = STATUS_SUCCESS;
+	IoStatusBlock->Information = 0;
+
+	bool existedBefore = false;
+	{
+		char *winPath = NULL;
+#ifdef WIBO_GUEST64
+		ULONG length = *(ULONG *)fromGuestPtr((GUEST_PTR)(uintptr_t)ObjectAttributes);
+		(void)length;
+		GUEST_PTR rootDir = *(GUEST_PTR *)((uint8_t *)fromGuestPtr((GUEST_PTR)(uintptr_t)ObjectAttributes) + 8);
+		GUEST_PTR objName = *(GUEST_PTR *)((uint8_t *)fromGuestPtr((GUEST_PTR)(uintptr_t)ObjectAttributes) + 16);
+#else
+		GUEST_PTR rootDir = *(GUEST_PTR *)((uint8_t *)fromGuestPtr((GUEST_PTR)(uintptr_t)ObjectAttributes) + 4);
+		GUEST_PTR objName = *(GUEST_PTR *)((uint8_t *)fromGuestPtr((GUEST_PTR)(uintptr_t)ObjectAttributes) + 8);
+#endif
+		if (!oaName((HANDLE)rootDir, objName, &winPath)) {
+			IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
+			DEBUG_LOG("-> 0x%x (bad name)\n", STATUS_INVALID_PARAMETER);
+			return STATUS_INVALID_PARAMETER;
+		}
+		char *hostPath = files_pathFromWindows(winPath);
+		struct stat st;
+		existedBefore = hostPath && stat(hostPath, &st) == 0;
+		free(hostPath);
+
+		// Map NtCreateFile dispositions onto CreateFile dispositions.
+		DWORD winDisp = OPEN_EXISTING;
+		switch (CreateDisposition) {
+		case FILE_CREATE:
+			winDisp = CREATE_NEW;
+			break;
+		case FILE_OPEN:
+			winDisp = OPEN_EXISTING;
+			break;
+		case FILE_OPEN_IF:
+			winDisp = OPEN_ALWAYS;
+			break;
+		case FILE_OVERWRITE:
+			winDisp = TRUNCATE_EXISTING;
+			break;
+		case FILE_SUPERSEDE:
+			winDisp = TRUNCATE_EXISTING;
+			break;
+		default:
+			free(winPath);
+			IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
+			return STATUS_INVALID_PARAMETER;
+		}
+
+		DWORD flags = FileAttributes & 0xFFFFu;
+		if (CreateOptions & FILE_DIRECTORY_FILE) {
+			flags |= FILE_FLAG_BACKUP_SEMANTICS;
+		}
+		if (CreateOptions & FILE_SYNCHRONOUS_IO_NONALERT) {
+			// wibo synchronous handles need no flag; accept and ignore.
+		}
+		bool nonDir = (CreateOptions & FILE_NON_DIRECTORY_FILE) != 0;
+		(void)nonDir;
+
+		HANDLE h = CreateFileA(winPath, DesiredAccess, ShareAccess, NULL, winDisp, flags, NO_HANDLE);
+		free(winPath);
+		if (h == INVALID_HANDLE_VALUE) {
+			DWORD err = kernel32_getLastError();
+			NTSTATUS status;
+			switch (err) {
+			case ERROR_FILE_NOT_FOUND:
+				status = (NTSTATUS)0xC0000034; // STATUS_OBJECT_NAME_NOT_FOUND
+				break;
+			case ERROR_PATH_NOT_FOUND:
+				status = (NTSTATUS)0xC000003A; // STATUS_OBJECT_PATH_NOT_FOUND
+				break;
+			case ERROR_FILE_EXISTS:
+			case ERROR_ALREADY_EXISTS:
+				status = (NTSTATUS)0xC0000035; // STATUS_OBJECT_NAME_COLLISION
+				break;
+			case ERROR_ACCESS_DENIED:
+				status = (NTSTATUS)0xC0000022; // STATUS_ACCESS_DENIED
+				break;
+			case ERROR_INVALID_PARAMETER:
+				status = STATUS_INVALID_PARAMETER;
+				break;
+			default:
+				status = wibo_statusFromWinError(err);
+				break;
+			}
+			IoStatusBlock->Status = status;
+			DEBUG_LOG("-> 0x%x (winerr %lu)\n", status, (unsigned long)err);
+			return status;
+		}
+		*FileHandle = h;
+		// Information: 1=opened existing, 2=created new. Wine fills this;
+		// ucrtbase/c1 check it for create-vs-open.
+		bool wasCreated = !existedBefore &&
+							(CreateDisposition == FILE_CREATE || CreateDisposition == FILE_OPEN_IF ||
+							 CreateDisposition == FILE_OVERWRITE_IF);
+		IoStatusBlock->Information = wasCreated ? 2 : 1;
+		IoStatusBlock->Status = STATUS_SUCCESS;
+		DEBUG_LOG("-> SUCCESS info=%lu h=%p\n", (unsigned long)IoStatusBlock->Information, (void *)h);
+		return STATUS_SUCCESS;
+	}
+}
+
+NTSTATUS WINAPI NtClose(HANDLE Handle) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("NtClose(%p)\n", (void *)Handle);
+	if (CloseHandle(Handle)) {
+		return STATUS_SUCCESS;
+	}
+	NTSTATUS status = STATUS_INVALID_HANDLE;
+	DEBUG_LOG("-> 0x%x\n", status);
+	return status;
+}
+
+// Directory query backing. c1 (MSVC 14.29) opens the source directory with
+// NtCreateFile(FILE_LIST_DIRECTORY) then calls NtQueryDirectoryFile with
+// FileDirectoryInformation (class 1), ReturnSingleEntry=TRUE, and a
+// FileName filter when looking up one file (hello.c). Wine returns
+// STATUS_NOT_IMPLEMENTED for every class in that shape, so c1 falls back
+// and reports C1083 even though the file exists. Real enumeration here is
+// small: readdir the directory fd, honour RestartScan and the optional
+// name filter, and pack entries. The DirectoryObject enumCookie tracks
+// the readdir position across calls; RestartScan resets it.
+typedef struct {
+	ULONG NextEntryOffset;
+	ULONG FileIndex;
+	LONGLONG CreationTime;
+	LONGLONG LastAccessTime;
+	LONGLONG LastWriteTime;
+	LONGLONG ChangeTime;
+	LONGLONG EndOfFile;
+	LONGLONG AllocationSize;
+	ULONG FileAttributes;
+	ULONG FileNameLength;
+	// WCHAR FileName[] follows.
+} FileDirInfo;
+
+typedef struct {
+	ULONG NextEntryOffset;
+	ULONG FileIndex;
+	LONGLONG CreationTime;
+	LONGLONG LastAccessTime;
+	LONGLONG LastWriteTime;
+	LONGLONG ChangeTime;
+	LONGLONG EndOfFile;
+	LONGLONG AllocationSize;
+	ULONG FileAttributes;
+	ULONG FileNameLength;
+	ULONG EaSize;
+	// WCHAR FileName[] follows (Full) or EaSize+ShortName then FileName (Both).
+} FileFullDirInfo;
+
+#define STATUS_NO_MORE_FILES_LOCAL ((NTSTATUS)0x80000006u)
+#define STATUS_BUFFER_TOO_SMALL_LOCAL ((NTSTATUS)0xC0000023u)
+
+NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
+									 PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
+									 FILE_INFORMATION_CLASS FileInformationClass, BOOLEAN ReturnSingleEntry,
+									 PUNICODE_STRING FileName, BOOLEAN RestartScan) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("NtQueryDirectoryFile(%p, %p, %p, %u, %u, %d, %p, %d) ", (void *)FileHandle, (void *)(uintptr_t)Event,
+			  FileInformation, (unsigned)Length, (unsigned)FileInformationClass, (int)ReturnSingleEntry, FileName,
+			  (int)RestartScan);
+	(void)Event;
+	(void)ApcRoutine;
+	(void)ApcContext;
+	if (!IoStatusBlock) {
+		return STATUS_INVALID_PARAMETER;
+	}
+	IoStatusBlock->Status = STATUS_SUCCESS;
+	IoStatusBlock->Information = 0;
+	if (!FileInformation || Length == 0) {
+		IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
+		return STATUS_INVALID_PARAMETER;
+	}
+	if (FileInformationClass != FileDirectoryInformation &&
+		FileInformationClass != FileFullDirectoryInformation && FileInformationClass != FileBothDirectoryInformation) {
+		IoStatusBlock->Status = STATUS_NOT_IMPLEMENTED;
+		DEBUG_LOG("-> 0x%x (class %u)\n", STATUS_NOT_IMPLEMENTED, (unsigned)FileInformationClass);
+		return STATUS_NOT_IMPLEMENTED;
+	}
+
+	ObjectBase *ref = Handles_getAs(wibo_handles(), FileHandle, ObjectType_Directory, NULL);
+	if (!ref) {
+		// c1 sometimes passes a plain file handle here after a failed
+		// directory open fallback; treat non-directories as not-implemented
+		// only when the handle is a valid FsObject, else invalid handle.
+		ObjectBase *fsRef = Handles_getWithFlag(wibo_handles(), FileHandle, Of_FsObject, NULL);
+		if (fsRef) {
+			ObjectBase_unref(fsRef);
+			IoStatusBlock->Status = STATUS_NOT_IMPLEMENTED;
+			return STATUS_NOT_IMPLEMENTED;
+		}
+		IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+		return STATUS_INVALID_HANDLE;
+	}
+	DirectoryObject *dir = (DirectoryObject *)ref;
+	if (!FsObject_valid(&dir->base)) {
+		ObjectBase_unref(ref);
+		IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+		return STATUS_INVALID_HANDLE;
+	}
+
+	char *filter = NULL;
+	if (FileName) {
+		UNICODE_STRING *fn = fromGuestPtr(FileName);
+		if (fn->Buffer && fn->Length > 0) {
+			const uint16_t *buf = fromGuestPtr(fn->Buffer);
+			filter = wideStringToString(buf, (int)(fn->Length / sizeof(WCHAR)));
+		}
+	}
+	if (RestartScan) {
+		dir->enumCookie = 0;
+	}
+	const char *dirPath = dir->base.canonicalPath ? dir->base.canonicalPath : ".";
+	DIR *dp = opendir(dirPath);
+	if (!dp) {
+		free(filter);
+		ObjectBase_unref(ref);
+		IoStatusBlock->Status = (NTSTATUS)0xC000003Au; // STATUS_OBJECT_PATH_NOT_FOUND
+		return IoStatusBlock->Status;
+	}
+
+	// Collect matching entries first so NextEntryOffset can be set
+	// correctly in one packing pass. Directories here are small.
+	typedef struct {
+		char *name;
+		struct stat st;
+	} DirMatch;
+	DirMatch *matches = NULL;
+	size_t nMatches = 0, capMatches = 0;
+	struct dirent *de;
+	while ((de = readdir(dp)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+			continue;
+		}
+		if (filter && strcasecmp(de->d_name, filter) != 0) {
+			continue;
+		}
+		if (nMatches == capMatches) {
+			capMatches = capMatches ? capMatches * 2 : 16;
+			matches = xrealloc(matches, capMatches * sizeof(*matches));
+		}
+		matches[nMatches].name = xstrdup(de->d_name);
+		char childPath[4096];
+		snprintf(childPath, sizeof(childPath), "%s/%s", dirPath, de->d_name);
+		memset(&matches[nMatches].st, 0, sizeof(matches[nMatches].st));
+		stat(childPath, &matches[nMatches].st);
+		nMatches++;
+	}
+	closedir(dp);
+	free(filter);
+
+	size_t skip = (size_t)dir->enumCookie;
+	if (skip >= nMatches) {
+		for (size_t i = 0; i < nMatches; i++) {
+			free(matches[i].name);
+		}
+		free(matches);
+		ObjectBase_unref(ref);
+		IoStatusBlock->Status = STATUS_NO_MORE_FILES_LOCAL;
+		DEBUG_LOG("-> 0x%x (no more)\n", STATUS_NO_MORE_FILES_LOCAL);
+		return STATUS_NO_MORE_FILES_LOCAL;
+	}
+
+	size_t avail = nMatches - skip;
+	size_t take = ReturnSingleEntry ? 1 : avail;
+	size_t written = 0;
+	size_t consumed = 0;
+	NTSTATUS status = STATUS_SUCCESS;
+
+	for (size_t idx = skip; idx < nMatches && consumed < take; idx++) {
+		DirMatch *m = &matches[idx];
+		uint16_t *wideName = stringToWideString(m->name, strlen(m->name));
+		size_t nameBytes = wstrlen(wideName) * sizeof(WCHAR);
+		size_t header = 0;
+		size_t entrySize = 0;
+		if (FileInformationClass == FileDirectoryInformation) {
+			header = sizeof(ULONG) * 2 + sizeof(LONGLONG) * 6 + sizeof(ULONG) * 2;
+			entrySize = header + nameBytes;
+		} else if (FileInformationClass == FileFullDirectoryInformation) {
+			header = sizeof(ULONG) * 2 + sizeof(LONGLONG) * 6 + sizeof(ULONG) * 3;
+			entrySize = header + nameBytes;
+		} else {
+			// Both: EaSize + ShortNameLength(1, padded to 4?) + ShortName[12] + FileName.
+			// Layout: ... FileNameLength(4) EaSize(4) ShortNameLength(1) pad(1)+ShortName(24) FileName.
+			header = sizeof(ULONG) * 2 + sizeof(LONGLONG) * 6 + sizeof(ULONG) * 3 + 2 + 12 * sizeof(WCHAR);
+			// Align header's short-name tail: struct pads to 8 for the
+			// following WCHAR array in practice via explicit fields; use
+			// the computed header and align entry start to 8 below.
+			entrySize = header + nameBytes;
+		}
+		entrySize = (entrySize + 7) & ~(size_t)7;
+		if (written + entrySize > Length) {
+			if (written == 0) {
+				status = STATUS_BUFFER_TOO_SMALL_LOCAL;
+			}
+			free(wideName);
+			break;
+		}
+		uint8_t *base = (uint8_t *)FileInformation + written;
+		FileDirInfo *d = (FileDirInfo *)base;
+		memset(base, 0, entrySize);
+		bool hasMore = (idx + 1 < nMatches) && (consumed + 1 < take || !ReturnSingleEntry);
+		// NextEntryOffset is 0 on the last entry returned in this call.
+		// When more entries remain beyond this call (ReturnSingleEntry or
+		// buffer full next round), the caller resumes with RestartScan
+		// FALSE and enumCookie picks up here. Set offset now; fix after
+		// we know whether this is the final packed entry.
+		d->FileIndex = (ULONG)(idx + 1);
+		d->CreationTime = timespecToFileTime(changeTimespec(&m->st));
+		d->LastAccessTime = timespecToFileTime(accessTimespec(&m->st));
+		d->LastWriteTime = timespecToFileTime(modifyTimespec(&m->st));
+		d->ChangeTime = d->CreationTime;
+		bool isDir = S_ISDIR(m->st.st_mode);
+		d->EndOfFile = isDir ? 0 : (LONGLONG)m->st.st_size;
+		d->AllocationSize = 0;
+		d->FileAttributes = buildFileAttributes(&m->st);
+		d->FileNameLength = (ULONG)nameBytes;
+		if (FileInformationClass == FileDirectoryInformation) {
+			memcpy(base + header, wideName, nameBytes);
+		} else if (FileInformationClass == FileFullDirectoryInformation) {
+			FileFullDirInfo *f = (FileFullDirInfo *)base;
+			f->EaSize = 0;
+			memcpy(base + header, wideName, nameBytes);
+		} else {
+			FileFullDirInfo *f = (FileFullDirInfo *)base;
+			f->EaSize = 0;
+			uint8_t *tail = base + sizeof(ULONG) * 2 + sizeof(LONGLONG) * 6 + sizeof(ULONG) * 3;
+			tail[0] = 0; // ShortNameLength
+			// ShortName[12] stays zeroed; FileName follows at header.
+			memcpy(base + header, wideName, nameBytes);
+			(void)tail;
+		}
+		(void)hasMore;
+		written += entrySize;
+		consumed++;
+		free(wideName);
+	}
+
+	// Patch NextEntryOffsets: chain packed entries, last one 0.
+	{
+		size_t off = 0;
+		for (size_t n = 0; n < consumed; n++) {
+			FileDirInfo *d = (FileDirInfo *)((uint8_t *)FileInformation + off);
+			if (n + 1 < consumed) {
+				size_t eSize = (FileInformationClass == FileDirectoryInformation)
+								   ? (sizeof(FileDirInfo) + d->FileNameLength)
+								   : (sizeof(FileFullDirInfo) + d->FileNameLength +
+									  (FileInformationClass == FileBothDirectoryInformation
+										   ? 2 + 12 * sizeof(WCHAR)
+										   : 0));
+				eSize = (eSize + 7) & ~(size_t)7;
+				d->NextEntryOffset = (ULONG)eSize;
+				off += eSize;
+			} else {
+				d->NextEntryOffset = 0;
+			}
+		}
+	}
+
+	dir->enumCookie = skip + consumed;
+	for (size_t i = 0; i < nMatches; i++) {
+		free(matches[i].name);
+	}
+	free(matches);
+	ObjectBase_unref(ref);
+
+	if (status != STATUS_SUCCESS && written == 0) {
+		IoStatusBlock->Status = status;
+		IoStatusBlock->Information = 0;
+		DEBUG_LOG("-> 0x%x (buffer too small)\n", status);
+		return status;
+	}
+	IoStatusBlock->Status = STATUS_SUCCESS;
+	IoStatusBlock->Information = written;
+	DEBUG_LOG("-> SUCCESS info=%zu entries=%zu\n", written, consumed);
+	return STATUS_SUCCESS;
 }
 
 NTSTATUS WINAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
@@ -956,12 +1381,146 @@ NTSTATUS WINAPI NtQueryInformationProcess(HANDLE ProcessHandle, PROCESSINFOCLASS
 	}
 }
 
+// RtlUnwind/RtlUnwindEx/RtlCaptureContext/RtlPcToFileHeader are declared
+// in ntdll.h so gentramp emits ntdll thunks, but the host symbols are the
+// kernel32 ones (errhandlingapi.c / winnt.c). Both thunk sets call the
+// same host symbol; there is only one definition. Do not define them here.
+
+// CRT family imported from ntdll by Wine ucrtbase. Forward to msvcrt.c.
+int CDECL _setjmp(void *buf) {
+	return msvcrt__setjmp(buf);
+}
+
+int CDECL _setjmpex(void *buf, void *registration) {
+	return msvcrt__setjmpex(buf, registration);
+}
+
+int CDECL longjmp(void *buf, int value) {
+	return msvcrt_longjmp(buf, value);
+}
+
+int CDECL _vsnprintf(char *buf, SIZE_T count, const char *format, void *ap) {
+	return msvcrt__vsnprintf(buf, count, format, ap);
+}
+
+// RtlCreateUnicodeString allocates the buffer with RtlAllocateHeap on the
+// process heap. Wine ucrtbase calls it for cwd handling in DllMain-adjacent
+// paths, so it must really copy. Verified against Wine: returns 1 on
+// success, Length=chars*2, MaximumLength=Length+2, buffer NUL-terminated.
+// NULL source yields an empty string (Length 0, MaximumLength 2). NULL
+// destination faults in Wine; wibo returns FALSE instead of crashing.
+BOOLEAN WINAPI RtlCreateUnicodeString(PUNICODE_STRING destinationString, LPCWSTR sourceString) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("RtlCreateUnicodeString(%p, %p)\n", (void *)(uintptr_t)destinationString, (void *)(uintptr_t)sourceString);
+	if (!destinationString) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	UNICODE_STRING *dest = fromGuestPtr(destinationString);
+	size_t chars = sourceString ? wstrlen(sourceString) : 0;
+	size_t bytes = (chars + 1) * sizeof(WCHAR);
+	WCHAR *copy = wibo_heap_guestMalloc(bytes);
+	if (!copy) {
+		dest->Length = 0;
+		dest->MaximumLength = 0;
+		dest->Buffer = GUEST_NULL;
+		return FALSE;
+	}
+	if (chars) {
+		memcpy(copy, sourceString, chars * sizeof(WCHAR));
+	}
+	copy[chars] = L'\0';
+	dest->Length = (USHORT)(chars * sizeof(WCHAR));
+	dest->MaximumLength = (USHORT)bytes;
+	dest->Buffer = toGuestPtr(copy);
+	return TRUE;
+}
+
+VOID WINAPI RtlFreeUnicodeString(PUNICODE_STRING unicodeString) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("RtlFreeUnicodeString(%p)\n", (void *)(uintptr_t)unicodeString);
+	if (!unicodeString) {
+		return;
+	}
+	UNICODE_STRING *str = fromGuestPtr(unicodeString);
+	if (str->Buffer) {
+		wibo_heap_guestFree(fromGuestPtr(str->Buffer));
+	}
+	str->Length = 0;
+	str->MaximumLength = 0;
+	str->Buffer = GUEST_NULL;
+}
+
+VOID WINAPI RtlInitUnicodeString(PUNICODE_STRING destinationString, LPCWSTR sourceString) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("RtlInitUnicodeString(%p, %p)\n", (void *)(uintptr_t)destinationString, (void *)(uintptr_t)sourceString);
+	if (!destinationString) {
+		return;
+	}
+	UNICODE_STRING *dest = fromGuestPtr(destinationString);
+	if (!sourceString) {
+		dest->Length = 0;
+		dest->MaximumLength = 0;
+		dest->Buffer = GUEST_NULL;
+		return;
+	}
+	size_t chars = wstrlen(sourceString);
+	dest->Length = (USHORT)(chars * sizeof(WCHAR));
+	dest->MaximumLength = (USHORT)((chars + 1) * sizeof(WCHAR));
+	dest->Buffer = toGuestPtr((const void *)sourceString);
+}
+
 NTSTATUS WINAPI LdrAddRefDll(ULONG Flags, HMODULE Module) {
 	DEBUG_LOG("STUB: LdrAddRefDll(%x, %p)\n", Flags, Module);
 	(void)Flags;
 	(void)Module;
 	return STATUS_SUCCESS;
 }
+
+#if !defined(WIBO_WINE_COMPAT) || WIBO_WINE_COMPAT
+// Wine debug channels stay off under wibo. __wine_dbg_header returning -1
+// is Wine's "channel disabled" result; wine_dbg_log in Wine DLLs skips all
+// output on -1. __wine_dbg_output is unreachable then, but stays a no-op in
+// case a caller reaches it directly. __wine_dbg_strdup must really copy:
+// Wine's msvcrt_init_args keeps the result as the live command-line copy.
+int CDECL __wine_dbg_get_channel_flags(const void *channel) {
+	HOST_CONTEXT_GUARD();
+	(void)channel;
+	return 0;
+}
+
+int CDECL __wine_dbg_header(const char *channel, const char *name, const char *file, unsigned int line, char *buf,
+							size_t size) {
+	HOST_CONTEXT_GUARD();
+	(void)channel;
+	(void)name;
+	(void)file;
+	(void)line;
+	(void)buf;
+	(void)size;
+	return -1;
+}
+
+int CDECL_VARARG __wine_dbg_output(const char *fmt, ...) {
+	HOST_CONTEXT_GUARD();
+	(void)fmt;
+	return 0;
+}
+
+char *CDECL __wine_dbg_strdup(const char *str) {
+	HOST_CONTEXT_GUARD();
+	if (!str) {
+		return NULL;
+	}
+	size_t len = strlen(str) + 1;
+	char *copy = wibo_heap_guestMalloc(len);
+	if (!copy) {
+		return NULL;
+	}
+	memcpy(copy, str, len);
+	return copy;
+}
+#endif
 
 #include "ntdll_trampolines.h"
 

@@ -2,7 +2,9 @@
 
 #include "common.h"
 #include "context.h"
+#include "errors.h"
 #include "heap.h"
+#include "kernel32/internal.h"
 #include "modules.h"
 
 #include <string.h>
@@ -47,6 +49,35 @@ UINT WINAPI SysStringLen(LPCWSTR pbstr) {
 	return bytes / sizeof(uint16_t);
 }
 
+// VariantInit/VariantClear. Ordinals per Wine oleaut32: 8=Init, 9=Clear.
+// Clear frees BSTR payloads only; other types just reset vt is wrong:
+// Wine leaves scalar vt untouched (verified). Only VT_BSTR frees+resets.
+#define VT_EMPTY_LOCAL 0
+#define VT_BSTR_LOCAL 8
+
+void WINAPI VariantInit(VARIANT *pvarg) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("VariantInit(%p)\n", pvarg);
+	if (!pvarg) {
+		return;
+	}
+	memset(pvarg, 0, sizeof(*pvarg));
+}
+
+HRESULT WINAPI VariantClear(VARIANT *pvarg) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("VariantClear(%p)\n", pvarg);
+	if (!pvarg) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return (HRESULT)0x80070057;
+	}
+	if (pvarg->vt == VT_BSTR_LOCAL && pvarg->bstrVal) {
+		SysFreeString(pvarg->bstrVal);
+		memset(pvarg, 0, sizeof(*pvarg));
+	}
+	return 0; // S_OK
+}
+
 #include "oleaut32_trampolines.h"
 
 static void *resolveByOrdinal(uint16_t ordinal) {
@@ -57,6 +88,10 @@ static void *resolveByOrdinal(uint16_t ordinal) {
 		return (void *)thunk_oleaut32_SysFreeString;
 	case 7:
 		return (void *)thunk_oleaut32_SysStringLen;
+	case 8:
+		return (void *)thunk_oleaut32_VariantInit;
+	case 9:
+		return (void *)thunk_oleaut32_VariantClear;
 	}
 	return NULL;
 }

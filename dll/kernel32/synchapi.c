@@ -363,6 +363,18 @@ void WINAPI Sleep(DWORD dwMilliseconds) {
 	usleep((useconds_t)dwMilliseconds * 1000);
 }
 
+BOOL WINAPI SwitchToThread(void) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SwitchToThread()\n");
+	int rc = sched_yield();
+	if (rc == 0) {
+		return TRUE;
+	}
+	// No other runnable thread: Wine returns FALSE here. sched_yield
+	// rarely fails on Linux, so FALSE is effectively unreachable.
+	return FALSE;
+}
+
 typedef struct {
 	bool initialOwner;
 } MutexMakeArgs;
@@ -547,6 +559,34 @@ HANDLE WINAPI CreateSemaphoreA(LPSECURITY_ATTRIBUTES lpSemaphoreAttributes, LONG
 	DEBUG_LOG("CreateSemaphoreA -> ");
 	uint16_t *wideName = lpName ? stringToWideString(lpName, SIZE_MAX) : NULL;
 	HANDLE h = CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, wideName);
+	free(wideName);
+	return h;
+}
+
+HANDLE WINAPI OpenSemaphoreW(DWORD dwDesiredAccess, BOOL bInheritHandle, LPCWSTR lpName) {
+	char *nameForLog = wideStringToString(lpName, -1);
+	DEBUG_LOG("OpenSemaphoreW(%lx, %d, %s)\n", (unsigned long)dwDesiredAccess, (int)bInheritHandle,
+			  nameForLog ? nameForLog : "(null)");
+	free(nameForLog);
+	if (!lpName || !lpName[0]) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return NO_HANDLE;
+	}
+	ObjectBase *obj = Namespace_getAs(&wibo_g_namespace, lpName, wstr_len(lpName), ObjectType_Semaphore);
+	if (!obj) {
+		kernel32_setLastError(ERROR_FILE_NOT_FOUND);
+		return NO_HANDLE;
+	}
+	uint32_t hflags = bInheritHandle ? HANDLE_FLAG_INHERIT : 0;
+	HANDLE h = Handles_alloc(wibo_handles(), obj, dwDesiredAccess, hflags);
+	DEBUG_LOG("OpenSemaphoreW -> %p\n", (void *)h);
+	return h;
+}
+
+HANDLE WINAPI OpenSemaphoreA(DWORD dwDesiredAccess, BOOL bInheritHandle, LPCSTR lpName) {
+	DEBUG_LOG("OpenSemaphoreA -> ");
+	uint16_t *wideName = lpName ? stringToWideString(lpName, SIZE_MAX) : NULL;
+	HANDLE h = OpenSemaphoreW(dwDesiredAccess, bInheritHandle, wideName);
 	free(wideName);
 	return h;
 }

@@ -14,6 +14,20 @@
 #define RPC_S_INVALID_ARG 87
 #define RPC_S_OUT_OF_MEMORY 14
 
+extern int ole32_fillRandomGuid(GUID *out);
+
+RPC_STATUS WINAPI UuidCreate(GUID *uuid) {
+	if (!uuid) {
+		return RPC_S_INVALID_ARG;
+	}
+	int rc = ole32_fillRandomGuid(uuid);
+	if (rc != 0) {
+		return RPC_S_OUT_OF_MEMORY;
+	}
+	return RPC_S_OK;
+}
+
+
 typedef VEC(uint16_t) U16Vec;
 
 typedef struct {

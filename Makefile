@@ -22,6 +22,8 @@
 #   WIBO_LIBURING_STATIC   1 links liburing statically (default 0)
 #   WIBO_ENABLE_WINE_DLLS  1 embeds the Wine CRT DLLs other than msvcrt in wibo32 (default 0).
 #                          msvcrt itself is always the built-in dll/msvcrt.c.
+#   WIBO_WINE_COMPAT       1 provides Wine-only ntdll exports (__wine_dbg_*) so Wine-built DLLs
+#                          such as ucrtbase can load (default 1).
 #   MINGW32_CC, MINGW32_WINDRES  fixture toolchain for wibo32 (default i686-w64-mingw32-gcc, -windres)
 #   MINGW64_CC, MINGW64_WINDRES  fixture toolchain for wibo64 (default x86_64-w64-mingw32-gcc, -windres)
 #   TEST_TIMEOUT           seconds allowed per fixture test (default 1500)
@@ -65,6 +67,10 @@ endif
 WIBO_ENABLE_LIBURING ?= 0
 WIBO_LIBURING_STATIC ?= 0
 WIBO_ENABLE_WINE_DLLS ?= 0
+WIBO_WINE_COMPAT ?= 1
+ifneq ($(filter-out 0 1,$(WIBO_WINE_COMPAT)),)
+$(error WIBO_WINE_COMPAT must be 0 or 1, got '$(WIBO_WINE_COMPAT)')
+endif
 TEST_TIMEOUT ?= 1500
 HOSTCC ?= $(CC)
 MINGW32_CC ?= i686-w64-mingw32-gcc
@@ -286,6 +292,7 @@ GUEST64_DEFS := $(if $(filter 1,$(GUEST64)),-DWIBO_GUEST64=1)
 # User CFLAGS follow OPT_FLAGS so they can override the optimization level.
 WIBO_COMMON_FLAGS := -Wall -Wextra $(OPT_FLAGS) $(CFLAGS) \
 	$(GNU_ONLY_FLAGS) $(WINE_DLL_DEFS) $(GETTID_DEFS) $(GUEST64_DEFS) -DWIBO_ENABLE_LIBURING=$(ENABLE_URING) \
+	-DWIBO_WINE_COMPAT=$(WIBO_WINE_COMPAT) \
 	-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 \
 	-I dll -I src -I $(GEN_DIR) -MMD -MP $(EXTRA_CFLAGS)
 WIBO_CFLAGS := $(WIBO_COMMON_FLAGS)
@@ -370,12 +377,12 @@ $(VENDOR_DIR)/%.dll:
 
 FIXTURE_NAMES := test_external_dll test_dll_attach_failure test_thread_notifications \
 	test_bcrypt test_shlwapi test_oleaut32 test_ws2 test_charupperbuff test_charlowerbuff test_ischar \
-	test_resources test_threading test_temppath test_outputdebugstring test_fullpath \
+	test_resources test_loadlibraryex_datafile test_threading test_temppath test_outputdebugstring test_fullpath \
 	test_oemconv test_imagehlp test_msvcrt_eof test_msvcrt_undname test_guid test_wctype test_copyfile test_console_title test_unhandled_filter test_gettempfilename test_getprocaddress test_getmodulehandleex test_tls test_tls_reloc \
 	test_fls test_fpu_state test_handleapi test_findfile test_getfileattributesex test_fileinfo_by_handle \
 	test_movefileex test_locale test_lstrcpyn test_critical_section test_synchapi \
 	test_processes test_heap test_heapvalidate test_actctx test_overlapped_io test_time \
-	test_ntdll_time test_virtualalloc test_virtualquery test_createfilemapping test_clsids \
+	test_ntdll_time test_wine_dbg test_virtualalloc test_virtualquery test_createfilemapping test_clsids \
 	test_rtl test_rtl_bitmap test_ntquery test_ntqueryfile test_ntreadfile test_ntwritefile \
 	test_pipe_io test_namedpipe test_sysdir test_stringapiset test_srw_lock test_init_once \
 	test_init_once_execute test_gettickcount64 test_slist_interlocked test_locale_ex \
@@ -399,7 +406,7 @@ TEST_SRC_test_cxx_eh64 := test/test_cxx_eh64.cpp
 TEST_CC_test_cxx_eh64 := $(MINGW64_CXX)
 TEST_CFLAGS_test_cxx_eh64 := -static
 endif
-FIXTURE_DLL_NAMES := external_exports dll_attach_failure thread_notifications tls_reloc
+FIXTURE_DLL_NAMES := external_exports dll_attach_failure thread_notifications tls_reloc datafile_res
 
 TEST_LIBS_test_bcrypt := -lbcrypt
 TEST_LIBS_test_shlwapi := -lshlwapi
@@ -416,6 +423,7 @@ TEST_LIBS_test_wait_on_address := -lsynchronization
 TEST_LIBS_test_resources := -lversion
 TEST_OBJS_test_resources := $(TEST_BIN_DIR)/test_resources_res.o
 TEST_DLL_SRC_tls_reloc := test/tls_reloc_dll.c
+TEST_OBJS_datafile_res := $(TEST_BIN_DIR)/datafile_res_res.o
 
 $(foreach t,$(FIXTURE_NAMES),$(eval TEST_SRC_$(t) ?= test/$(t).c))
 $(foreach d,$(FIXTURE_DLL_NAMES),$(eval TEST_DLL_SRC_$(d) ?= test/$(d).c))
@@ -425,14 +433,17 @@ $$(TEST_BIN_DIR)/$(1).exe: $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) | $$(TEST_BIN_DI
 	$$(or $$(TEST_CC_$(1)),$$(MINGW_CC)) -Wall -Wextra -O2 $$(TEST_CFLAGS_$(1)) -I test -o $$@ $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) $$(TEST_LIBS_$(1))
 endef
 define FIXTURE_DLL_RULE
-$$(TEST_BIN_DIR)/$(1).dll: $$(TEST_DLL_SRC_$(1)) | $$(TEST_BIN_DIR)
-	$$(MINGW_CC) -Wall -Wextra -O2 -shared -I test -o $$@ $$(TEST_DLL_SRC_$(1))
+$$(TEST_BIN_DIR)/$(1).dll: $$(TEST_DLL_SRC_$(1)) $$(TEST_OBJS_$(1)) | $$(TEST_BIN_DIR)
+	$$(MINGW_CC) -Wall -Wextra -O2 -shared -I test -o $$@ $$(TEST_DLL_SRC_$(1)) $$(TEST_OBJS_$(1))
 endef
 $(foreach t,$(FIXTURE_NAMES),$(eval $(call FIXTURE_EXE_RULE,$(t))))
 $(foreach d,$(FIXTURE_DLL_NAMES),$(eval $(call FIXTURE_DLL_RULE,$(d))))
 
 $(TEST_BIN_DIR)/test_resources_res.o: test/test_resources.rc | $(TEST_BIN_DIR)
 	cd $(TEST_BIN_DIR) && $(MINGW_WINDRES) $(abspath test/test_resources.rc) -O coff -o test_resources_res.o
+
+$(TEST_BIN_DIR)/datafile_res_res.o: test/datafile_res.rc | $(TEST_BIN_DIR)
+	cd $(TEST_BIN_DIR) && $(MINGW_WINDRES) $(abspath test/datafile_res.rc) -O coff -o datafile_res_res.o
 
 FIXTURE_EXE_OUTS := $(addprefix $(TEST_BIN_DIR)/,$(addsuffix .exe,$(FIXTURE_NAMES)))
 FIXTURE_DLL_OUTS := $(addprefix $(TEST_BIN_DIR)/,$(addsuffix .dll,$(FIXTURE_DLL_NAMES)))

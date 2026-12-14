@@ -1454,6 +1454,21 @@ BOOL WINAPI IsBadWritePtr(LPVOID lp, UINT_PTR ucb) {
 	return FALSE;
 }
 
+// Wine's ucrtbase validates its locale table entry with IsBadStringPtrA
+// during DllMain. Like IsBadReadPtr above, only NULL is "bad" here: probing
+// guest pages for readability would need SEH on the host side.
+BOOL WINAPI IsBadStringPtrA(LPCSTR lp, UINT_PTR ucchMax) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsBadStringPtrA(%p, %zu)\n", lp, (size_t)ucchMax);
+	return lp == NULL;
+}
+
+BOOL WINAPI IsBadStringPtrW(LPCWSTR lp, UINT_PTR ucchMax) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("IsBadStringPtrW(%p, %zu)\n", lp, (size_t)ucchMax);
+	return lp == NULL;
+}
+
 BOOL WINAPI GetComputerNameA(LPSTR lpBuffer, LPDWORD nSize) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("GetComputerNameA(%p, %p)\n", lpBuffer, nSize);
@@ -1596,6 +1611,56 @@ void WINAPI GlobalMemoryStatus(LPMEMORYSTATUS lpBuffer) {
 	lpBuffer->dwAvailPageFile = clampToSizeT(availPageFile);
 	lpBuffer->dwTotalVirtual = clampToSizeT(totalVirtual);
 	lpBuffer->dwAvailVirtual = clampToSizeT(availVirtual);
+}
+
+// GlobalMemoryStatusEx: unclamped 64-bit sizes. dwLength must be set by the
+// caller to sizeof(MEMORYSTATUSEX); anything else fails with FALSE (Wine
+// checks 0x40 == sizeof). NULL faults in Wine; wibo fails cleanly instead.
+BOOL WINAPI GlobalMemoryStatusEx(LPMEMORYSTATUSEX lpBuffer) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("GlobalMemoryStatusEx(%p)\n", lpBuffer);
+	if (!lpBuffer || lpBuffer->dwLength != sizeof(*lpBuffer)) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	memset(lpBuffer, 0, sizeof(*lpBuffer));
+	lpBuffer->dwLength = sizeof(*lpBuffer);
+
+	MemorySnapshot snapshot;
+	if (!queryHostMemory(&snapshot)) {
+		lpBuffer->ullTotalPhys = 0;
+		lpBuffer->ullAvailPhys = 0;
+		lpBuffer->ullTotalPageFile = 0;
+		lpBuffer->ullAvailPageFile = 0;
+	} else {
+		lpBuffer->ullTotalPhys = snapshot.totalPhys;
+		lpBuffer->ullAvailPhys = snapshot.availPhys;
+		lpBuffer->ullTotalPageFile = snapshot.totalPageFile;
+		lpBuffer->ullAvailPageFile = snapshot.availPageFile;
+	}
+	const uint64_t kMinAppAddr = 0x00010000ULL;
+#ifdef WIBO_GUEST64
+	const uint64_t kMaxAppAddr = 0x00007FFFFFFEFFFFULL;
+#else
+	const uint64_t kMaxAppAddr = 0x7FFEFFFFULL;
+#endif
+	lpBuffer->ullTotalVirtual = kMaxAppAddr - kMinAppAddr + 1;
+	lpBuffer->ullAvailVirtual = lpBuffer->ullTotalVirtual;
+	lpBuffer->ullAvailExtendedVirtual = lpBuffer->ullAvailVirtual;
+	if (lpBuffer->ullAvailPhys > lpBuffer->ullTotalPhys) {
+		lpBuffer->ullAvailPhys = lpBuffer->ullTotalPhys;
+	}
+	if (lpBuffer->ullAvailPageFile > lpBuffer->ullTotalPageFile) {
+		lpBuffer->ullAvailPageFile = lpBuffer->ullTotalPageFile;
+	}
+	if (lpBuffer->ullTotalPhys > 0) {
+		uint64_t used = lpBuffer->ullTotalPhys > lpBuffer->ullAvailPhys
+							? lpBuffer->ullTotalPhys - lpBuffer->ullAvailPhys
+							: 0;
+		uint64_t load = (used * 100) / lpBuffer->ullTotalPhys;
+		lpBuffer->dwMemoryLoad = (DWORD)minU64(load, 100);
+	}
+	return TRUE;
 }
 
 HLOCAL WINAPI LocalAlloc(UINT uFlags, SIZE_T uBytes) {

@@ -86,3 +86,18 @@ PSLIST_ENTRY WINAPI InterlockedPopEntrySList(PSLIST_HEADER ListHead) {
 	pthread_mutex_unlock(&g_slistLock);
 	return entry;
 }
+
+PSLIST_ENTRY WINAPI InterlockedFlushSList(PSLIST_HEADER ListHead) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("InterlockedFlushSList(%p)\n", ListHead);
+	if (!ListHead) {
+		return NULL;
+	}
+	pthread_mutex_lock(&g_slistLock);
+	GUEST_PTR previous = ListHead->Head;
+	ListHead->Head = GUEST_NULL;
+	ListHead->Depth = 0;
+	ListHead->Sequence++;
+	pthread_mutex_unlock(&g_slistLock);
+	return (PSLIST_ENTRY)fromGuestPtr(previous);
+}

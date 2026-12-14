@@ -117,6 +117,10 @@ typedef struct {
 	bool processAttachCalled;
 	bool processAttachSucceeded;
 	bool threadNotificationsEnabled;
+	// True for LOAD_LIBRARY_AS_DATAFILE handles: mapped for resources only.
+	// Such modules never resolve imports, run DllMain, or enter the main
+	// alias maps. FreeLibrary is a no-op for them (see modules.c).
+	bool datafileOnly;
 	uint32_t exportOrdinalBase;
 	PtrVec exportsByOrdinal;
 	// Keyed by export name bytes (strlen); values hold a uint16_t cast to void *.
@@ -145,6 +149,14 @@ bool wibo_initializeModuleTls(ModuleInfo *module);
 void wibo_releaseModuleTls(ModuleInfo *module);
 
 ModuleInfo *wibo_loadModule(const char *name);
+// LoadLibraryEx dwFlags values wibo understands. Keep in sync with libloaderapi.c.
+#define WIBO_LOAD_AS_DATAFILE 0x00000002u
+#define WIBO_LOAD_AS_IMAGE_RESOURCE 0x00000020u
+#define WIBO_LOAD_AS_DATAFILE_EXCLUSIVE 0x00000040u
+#define WIBO_LOAD_DONT_RESOLVE_REFS 0x00000001u
+#define WIBO_LOAD_RESOURCE_ONLY_MASK \
+	(WIBO_LOAD_AS_DATAFILE | WIBO_LOAD_AS_IMAGE_RESOURCE | WIBO_LOAD_AS_DATAFILE_EXCLUSIVE)
+ModuleInfo *wibo_loadModuleEx(const char *name, unsigned int dwFlags);
 void wibo_freeModule(ModuleInfo *info);
 void *wibo_findExportByName(ModuleInfo *info, const char *funcName);
 void *wibo_findExportByOrdinal(ModuleInfo *info, uint16_t ordinal);

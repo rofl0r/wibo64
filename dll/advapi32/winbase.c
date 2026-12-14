@@ -182,6 +182,35 @@ BOOL WINAPI GetUserNameA(LPSTR lpBuffer, LPDWORD pcbBuffer) {
 	return TRUE;
 }
 
+// Fixed non-zero handle keeps callers that check the handle happy. Wine
+// hands out a real provider handle; nothing here distinguishes them.
+static const ULONGLONG kEtwStubHandle = 0x1;
+
+ULONG WINAPI EventRegister(const void *ProviderId, void *EnableCallback, void *CallbackContext,
+						   ULONGLONG *RegistrationHandle) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("EventRegister(%p, %p, %p, %p)\n", ProviderId, EnableCallback, CallbackContext, RegistrationHandle);
+	if (RegistrationHandle) {
+		*RegistrationHandle = kEtwStubHandle;
+	}
+	return ERROR_SUCCESS;
+}
+
+ULONG WINAPI EventWrite(ULONGLONG RegistrationHandle, const void *EventDescriptor, ULONG UserDataCount,
+						const EVENT_DATA_DESCRIPTOR *UserData) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("EventWrite(%llu, %p, %u, %p)\n", RegistrationHandle, EventDescriptor, UserDataCount, UserData);
+	(void)RegistrationHandle;
+	return ERROR_SUCCESS;
+}
+
+ULONG WINAPI EventUnregister(ULONGLONG RegistrationHandle) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("EventUnregister(%llu)\n", RegistrationHandle);
+	(void)RegistrationHandle;
+	return ERROR_SUCCESS;
+}
+
 BOOL WINAPI GetUserNameW(LPWSTR lpBuffer, LPDWORD pcbBuffer) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("GetUserNameW(%p, %p)\n", lpBuffer, pcbBuffer);

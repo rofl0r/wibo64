@@ -14,6 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+// LoadLibraryEx dwFlags (winbase.h). wibo_loadModuleEx understands the
+// resource-only bits plus DONT_RESOLVE_DLL_REFERENCES; the rest (search
+// path modifiers, altered search path, ignore-code-authz) are accepted
+// and ignored for now. cl.exe passes 0x3c for clui.dll:
+// AS_IMAGE_RESOURCE (0x20) | IGNORE_CODE_AUTHZ (0x10) |
+// ALTERED_SEARCH_PATH (0x08) | 0x04 (legacy LOAD_LIBRARY_AS... reserved).
+#define LOAD_LIBRARY_AS_DATAFILE 0x00000002u
+#define LOAD_LIBRARY_AS_IMAGE_RESOURCE 0x00000020u
+#define LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE 0x00000040u
+#define LOAD_LIBRARY_RESOURCE_ONLY_MASK \
+	(LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE)
+
 #define GET_MODULE_HANDLE_EX_FLAG_PIN 0x00000001
 #define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 0x00000002
 #define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x00000004
@@ -82,6 +94,38 @@ HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName) {
 		return result;
 	}
 	return GetModuleHandleA(NULL);
+}
+
+BOOL WINAPI GetModuleHandleExA(DWORD dwFlags, LPCSTR lpModuleName, HMODULE *phModule) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("GetModuleHandleExA(%x, %s, %p)\n", dwFlags, lpModuleName ? lpModuleName : "(null)", phModule);
+	if (!phModule) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	*phModule = NO_HANDLE;
+	if ((dwFlags & ~GET_MODULE_HANDLE_EX_VALID_FLAGS) != 0 ||
+		((dwFlags & GET_MODULE_HANDLE_EX_FLAG_PIN) && (dwFlags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT))) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	ModuleInfo *module = NULL;
+	if (dwFlags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) {
+		module = wibo_moduleInfoFromAddress((void *)lpModuleName);
+	} else {
+		module = wibo_findLoadedModule(lpModuleName);
+	}
+	if (!module) {
+		kernel32_setLastError(ERROR_MOD_NOT_FOUND);
+		return FALSE;
+	}
+	if (dwFlags & GET_MODULE_HANDLE_EX_FLAG_PIN) {
+		module->refCount = UINT_MAX;
+	} else if (!(dwFlags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT) && module->refCount != UINT_MAX) {
+		module->refCount++;
+	}
+	*phModule = module->handle;
+	return TRUE;
 }
 
 BOOL WINAPI GetModuleHandleExW(DWORD dwFlags, LPCWSTR lpModuleName, HMODULE *phModule) {
@@ -305,20 +349,48 @@ HMODULE WINAPI LoadLibraryW(LPCWSTR lpLibFileName) {
 HMODULE WINAPI LoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
 	HOST_CONTEXT_GUARD();
 	(void)hFile;
-	// TODO: handle dwFlags properly
 	DEBUG_LOG("LoadLibraryExA(%s, %x)\n", lpLibFileName, dwFlags);
-	return LoadLibraryA(lpLibFileName);
+	if (!lpLibFileName) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return NO_HANDLE;
+	}
+	const ModuleInfo *info = wibo_loadModuleEx(lpLibFileName, dwFlags);
+	if (!info) {
+		return NO_HANDLE;
+	}
+	return info->handle;
 }
 
 HMODULE WINAPI LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
 	HOST_CONTEXT_GUARD();
 	(void)hFile;
-	// TOOD: handle dwFlags properly
 	DEBUG_LOG("LoadLibraryExW(%x) -> ", dwFlags);
+	if (!lpLibFileName) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return NO_HANDLE;
+	}
 	char *filename = wideStringToString(lpLibFileName, -1);
-	HMODULE result = LoadLibraryA(filename);
+	const ModuleInfo *info = wibo_loadModuleEx(filename, dwFlags);
 	free(filename);
-	return result;
+	if (!info) {
+		return NO_HANDLE;
+	}
+	return info->handle;
+}
+
+// FreeLibraryAndExitThread: decrement the module refcount (running detach
+// notifications on last release), then terminate the current thread with
+// dwExitCode. NULL module just exits the thread. Never returns.
+_Noreturn void WINAPI FreeLibraryAndExitThread(HMODULE hLibModule, DWORD dwExitCode) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("FreeLibraryAndExitThread(%p, %u)\n", hLibModule, dwExitCode);
+	if (hLibModule) {
+		ModuleInfo *info = wibo_moduleInfoFromHandle(hLibModule);
+		if (info) {
+			wibo_freeModule(info);
+		}
+	}
+	kernel32_exitThreadInternal(dwExitCode);
 }
 
 BOOL WINAPI FreeLibrary(HMODULE hLibModule) {

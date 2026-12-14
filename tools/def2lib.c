@@ -25,6 +25,7 @@
  * emits the same bytes with the DLL name substituted.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -301,6 +302,11 @@ static void coffFree(CoffObj *o) {
 }
 
 // .debug$S payload LIB emits: signature, one compile-record naming the DLL.
+// X64 (LIB 14.29) record 2 differs from X86: u32 7, u32 0xD0 (machine
+// 0x8664 in low half, 0 in high), u32 0, u16 0x000E, u16 0x001D,
+// u16 0x75CF, u8 0x12, name. Total shrinks by 1 (no trailing NUL pad to
+// 4-byte boundary difference comes from the field sizes).
+static unsigned char *makeDebugDataX64(const char *dllName, size_t *outLen);
 static unsigned char *makeDebugData(const char *dllName, size_t *outLen) {
 	// Layout (66 bytes for MSVCR71.dll, name length drives the tail):
 	//   u32 2 (CV_SIGNATURE_C13)
@@ -351,6 +357,61 @@ static unsigned char *makeDebugData(const char *dllName, size_t *outLen) {
 	buf[n++] = 0x12;
 	const char *who = "Microsoft (R) LINK";
 	size_t wl = strlen(who) + 1;
+	memcpy(buf + n, who, wl);
+	n += wl;
+	put16(buf + rec2LenPos, (uint16_t)(n - rec2LenPos - 2));
+	unsigned char *out = xrealloc(NULL, n);
+	memcpy(out, buf, n);
+	*outLen = n;
+	return out;
+}
+
+static unsigned char *makeDebugDataX64(const char *dllName, size_t *outLen) {
+	// Verified byte-for-byte against LIB.EXE 14.29 output for kernel32.dll
+	// (66 bytes): same record 1, record 2: len, kind 0x1013, u32 7,
+	// u32 0xD0, u32 0, u16 0x000E, u16 0x001D, u16 0x75CF, u8 0x12,
+	// "Microsoft (R) LINK" (18 chars, no NUL in the 66-byte form; the
+	// section size is record-driven, names longer than kernel32.dll
+	// grow both records by the name delta).
+	size_t nameLen = strlen(dllName);
+	unsigned char buf[512];
+	memset(buf, 0, sizeof(buf));
+	size_t n = 0;
+	put32(buf + n, 2);
+	n += 4;
+	size_t rec1LenPos = n;
+	put16(buf + n, 0);
+	n += 2;
+	put16(buf + n, 9);
+	n += 2;
+	put16(buf + n, 0);
+	n += 2;
+	put16(buf + n, 0);
+	n += 2;
+	buf[n++] = (unsigned char)nameLen;
+	memcpy(buf + n, dllName, nameLen);
+	n += nameLen;
+	put16(buf + rec1LenPos, (uint16_t)(n - rec1LenPos - 2));
+	size_t rec2LenPos = n;
+	put16(buf + n, 0);
+	n += 2;
+	put16(buf + n, 0x1013);
+	n += 2;
+	put32(buf + n, 7);
+	n += 4;
+	put32(buf + n, 0xD0);
+	n += 4;
+	put32(buf + n, 0);
+	n += 4;
+	put16(buf + n, 0x000E);
+	n += 2;
+	put16(buf + n, 0x001D);
+	n += 2;
+	put16(buf + n, 0x75CF);
+	n += 2;
+	buf[n++] = 0x12;
+	const char *who = "Microsoft (R) LINK";
+	size_t wl = strlen(who);
 	memcpy(buf + n, who, wl);
 	n += wl;
 	put16(buf + rec2LenPos, (uint16_t)(n - rec2LenPos - 2));
@@ -576,11 +637,14 @@ static void writeArchive(FILE *out, const char *dllName, uint16_t machine) {
 // objects; for name-import code objects LIB writes the hint too (small
 // ints seen). typeInfo 8 members show hint = export ordinal index.
 static void emitImport(const char *dllName, Export *e, uint16_t machine) {
-	// Plain C code names get an underscore prefix in the tail and the
-	// archive symbol table (name type 2: _printf imports "printf").
-	// LIB always prefixes, even for def names that already start
-	// with "_": __uncaught_exception becomes ___uncaught_exception.
-	if (!e->isData && e->symName[0] != '?') {
+	const bool isX64 = machine == 0x8664;
+	// X86 only: plain C code names get an underscore prefix in the tail
+	// and the archive symbol table (name type 2: _printf imports
+	// "printf"). LIB always prefixes on X86, even for def names that
+	// already start with "_": __uncaught_exception becomes
+	// ___uncaught_exception. X64 names are undecorated: no prefix,
+	// name type 1 (verified against LIB.EXE 14.29 output).
+	if (!isX64 && !e->isData && e->symName[0] != '?') {
 		char tmp[1024];
 		snprintf(tmp, sizeof(tmp), "_%s", e->symName);
 		snprintf(e->symName, sizeof(e->symName), "%s", tmp);
@@ -597,7 +661,9 @@ static void emitImport(const char *dllName, Export *e, uint16_t machine) {
 	put32(body + 12, (uint32_t)tailLen);
 	put16(body + 16, (uint16_t)e->hint);
 	uint16_t nameType;
-	if (e->isData) {
+	if (isX64) {
+		nameType = 1; // undecorated names import verbatim (code and data)
+	} else if (e->isData) {
 		nameType = (e->symName[0] == '?' && e->symName[1] == '?') ? 1 : 2;
 	} else if (e->symName[0] == '?') {
 		nameType = 1; // mangled names need no prefix stripping
@@ -627,8 +693,26 @@ static void emitImport(const char *dllName, Export *e, uint16_t machine) {
 }
 
 static void addDescriptorMembers(const char *dllName, uint16_t machine) {
+	const bool x64 = machine == 0x8664;
 	char base[128];
-	dllBaseUpper(dllName, base, sizeof(base));
+	if (x64) {
+		// LIB 14.29 keeps the DLL base case (__IMPORT_DESCRIPTOR_kernel32).
+		const char *b = dllName;
+		const char *slash = b;
+		for (const char *p = b; *p; p++) {
+			if (*p == '\\' || *p == '/') {
+				slash = p + 1;
+			}
+		}
+		b = slash;
+		size_t i = 0;
+		for (; b[i] && b[i] != '.' && i + 1 < sizeof(base); i++) {
+			base[i] = b[i];
+		}
+		base[i] = 0;
+	} else {
+		dllBaseUpper(dllName, base, sizeof(base));
+	}
 	char descSym[512];
 	char nullSym[512];
 	char thunkSym[512];
@@ -636,38 +720,46 @@ static void addDescriptorMembers(const char *dllName, uint16_t machine) {
 	snprintf(nullSym, sizeof(nullSym), "__NULL_IMPORT_DESCRIPTOR");
 	snprintf(thunkSym, sizeof(thunkSym), "%c%s_NULL_THUNK_DATA", 0x7F, base);
 
+	const bool isX64 = machine == 0x8664;
+	const uint32_t compId = isX64 ? 0x010175CFu : 0x41FE8u;
+	const uint16_t relocType = isX64 ? 3 : 7; // ADDR32NB (x64) vs DIR32NB (x86)
 	size_t dbgLen = 0;
-	unsigned char *dbg = makeDebugData(dllName, &dbgLen);
-	(void)dbg;
+	unsigned char *dbg = isX64 ? makeDebugDataX64(dllName, &dbgLen) : makeDebugData(dllName, &dbgLen);
 
 	// Member A: import descriptor (.idata$2 + .idata$6 + opt header).
 	{
 		CoffObj o;
 		memset(&o, 0, sizeof(o));
 		o.machine = machine;
-		o.chars = 0x0100;
-		o.optHdrSize = 224;
+		o.chars = isX64 ? 0 : 0x0100;
+		o.optHdrSize = isX64 ? 0 : 224;
 		o.nSecs = 3;
 		o.secs = calloc(3, sizeof(Section));
 		// .debug$S
 		strcpy(o.secs[0].name, ".debug$S");
-		o.secs[0].data = makeDebugData(dllName, &dbgLen);
+		o.secs[0].data = dbg;
+		dbg = NULL;
 		o.secs[0].size = (uint32_t)dbgLen;
 		o.secs[0].chars = 0x42100040;
-		// .idata$2 (20 zero bytes, 3 relocs type 7 DIR32NB)
+		// .idata$2 (20 zero bytes, 3 relocs)
 		strcpy(o.secs[1].name, ".idata$2");
 		o.secs[1].data = xrealloc(NULL, 20);
 		memset(o.secs[1].data, 0, 20);
 		o.secs[1].size = 20;
 		o.secs[1].chars = 0xC0300040;
-		// .idata$6 (DLL name)
+		// .idata$6 (DLL name). X64 pads to an even size (kernel32.dll:
+		// 13 -> 14). Name bytes + NUL (+ pad).
 		strcpy(o.secs[2].name, ".idata$6");
 		o.secs[2].size = (uint32_t)strlen(dllName) + 1;
+		if (isX64 && (o.secs[2].size & 1)) {
+			o.secs[2].size++;
+		}
 		o.secs[2].data = xrealloc(NULL, o.secs[2].size);
-		memcpy(o.secs[2].data, dllName, o.secs[2].size);
+		memset(o.secs[2].data, 0, o.secs[2].size);
+		memcpy(o.secs[2].data, dllName, strlen(dllName) + 1);
 		o.secs[2].chars = 0xC0200040;
 
-		coffAddSym(&o, "@comp.id", 0x41FE8, -1, 3);
+		coffAddSym(&o, "@comp.id", compId, -1, 3);
 		int descIdx = o.nSyms;
 		coffAddSym(&o, descSym, 0, 2, 2);
 		int id2Idx = o.nSyms;
@@ -684,14 +776,17 @@ static void addDescriptorMembers(const char *dllName, uint16_t machine) {
 		// +0x0C -> .idata$6 section sym (idx 3), Name RVA;
 		// +0x10 -> .idata$5 section sym (idx 5), FirstThunk.
 		// Type 7 = IMAGE_REL_I386_DIR32NB.
-		coffAddReloc(&o.secs[1], 12, 3, 7);
-		coffAddReloc(&o.secs[1], 0, 4, 7);
-		coffAddReloc(&o.secs[1], 16, 5, 7);
+		coffAddReloc(&o.secs[1], 12, 3, relocType);
+		coffAddReloc(&o.secs[1], 0, 4, relocType);
+		coffAddReloc(&o.secs[1], 16, 5, relocType);
 
 		size_t len = 0;
 		unsigned char *body = coffBuild(&o, &len);
-		// Patch optional header into the built body at offset 20.
-		optHeader224(body + 20);
+		// Patch optional header into the built body at offset 20 (x86 only;
+		// x64 descriptor objects carry no optional header).
+		if (!isX64) {
+			optHeader224(body + 20);
+		}
 		size_t mi = g_nMembers;
 		addMemberRaw(dllName, body, len);
 		addArchiveSym(descSym, mi);
@@ -702,12 +797,12 @@ static void addDescriptorMembers(const char *dllName, uint16_t machine) {
 		CoffObj o;
 		memset(&o, 0, sizeof(o));
 		o.machine = machine;
-		o.chars = 0x0100;
+		o.chars = isX64 ? 0 : 0x0100;
 		o.optHdrSize = 0;
 		o.nSecs = 2;
 		o.secs = calloc(2, sizeof(Section));
 		strcpy(o.secs[0].name, ".debug$S");
-		o.secs[0].data = makeDebugData(dllName, &dbgLen);
+		o.secs[0].data = isX64 ? makeDebugDataX64(dllName, &dbgLen) : makeDebugData(dllName, &dbgLen);
 		o.secs[0].size = (uint32_t)dbgLen;
 		o.secs[0].chars = 0x42100040;
 		strcpy(o.secs[1].name, ".idata$3");
@@ -715,7 +810,7 @@ static void addDescriptorMembers(const char *dllName, uint16_t machine) {
 		memset(o.secs[1].data, 0, 20);
 		o.secs[1].size = 20;
 		o.secs[1].chars = 0xC0300040;
-		coffAddSym(&o, "@comp.id", 0x41FE8, -1, 3);
+		coffAddSym(&o, "@comp.id", compId, -1, 3);
 		coffAddSym(&o, nullSym, 0, 2, 2);
 		size_t len = 0;
 		unsigned char *body = coffBuild(&o, &len);
@@ -724,30 +819,31 @@ static void addDescriptorMembers(const char *dllName, uint16_t machine) {
 		addArchiveSym(nullSym, mi);
 		coffFree(&o);
 	}
-	// Member C: null thunk data (.idata$5 + .idata$4, 4 bytes each).
+	// Member C: null thunk data (.idata$5 + .idata$4; 8 bytes each on x64,
+	// 4 on x86, chars C0400040 vs C0300040).
 	{
 		CoffObj o;
 		memset(&o, 0, sizeof(o));
 		o.machine = machine;
-		o.chars = 0x0100;
+		o.chars = isX64 ? 0 : 0x0100;
 		o.optHdrSize = 0;
 		o.nSecs = 3;
 		o.secs = calloc(3, sizeof(Section));
 		strcpy(o.secs[0].name, ".debug$S");
-		o.secs[0].data = makeDebugData(dllName, &dbgLen);
+		o.secs[0].data = isX64 ? makeDebugDataX64(dllName, &dbgLen) : makeDebugData(dllName, &dbgLen);
 		o.secs[0].size = (uint32_t)dbgLen;
 		o.secs[0].chars = 0x42100040;
 		strcpy(o.secs[1].name, ".idata$5");
-		o.secs[1].data = xrealloc(NULL, 4);
-		memset(o.secs[1].data, 0, 4);
-		o.secs[1].size = 4;
-		o.secs[1].chars = 0xC0300040;
+		o.secs[1].data = xrealloc(NULL, isX64 ? 8 : 4);
+		memset(o.secs[1].data, 0, isX64 ? 8 : 4);
+		o.secs[1].size = isX64 ? 8 : 4;
+		o.secs[1].chars = isX64 ? 0xC0400040 : 0xC0300040;
 		strcpy(o.secs[2].name, ".idata$4");
-		o.secs[2].data = xrealloc(NULL, 4);
-		memset(o.secs[2].data, 0, 4);
-		o.secs[2].size = 4;
-		o.secs[2].chars = 0xC0300040;
-		coffAddSym(&o, "@comp.id", 0x41FE8, -1, 3);
+		o.secs[2].data = xrealloc(NULL, isX64 ? 8 : 4);
+		memset(o.secs[2].data, 0, isX64 ? 8 : 4);
+		o.secs[2].size = isX64 ? 8 : 4;
+		o.secs[2].chars = isX64 ? 0xC0400040 : 0xC0300040;
+		coffAddSym(&o, "@comp.id", compId, -1, 3);
 		coffAddSym(&o, thunkSym, 0, 2, 2);
 		size_t len = 0;
 		unsigned char *body = coffBuild(&o, &len);
@@ -890,17 +986,22 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
-	// Resolve symbol and import names, then sort by symbol name. LIB.EXE
-	// emits members in def order? Dumps show members sorted by symbol name
-	// (def order from dll2def is export-address order, already sorted).
-	// Keep def order; hint is the export index.
+	// Resolve symbol and import names. Member order: LIB sorts import
+	// objects by symbol name (verified x64 LIB 14.29 and x86 LIB 6.0:
+	// genuine tails are bytewise sorted). Hints are assigned after the
+	// sort below, in sorted order (verified x64: CloseHandle in def
+	// position 1 carries hint 0 in LIB output).
 	for (size_t i = 0; i < nExps; i++) {
 		Export *e = &exps[i];
 		if (e->isOrdinal) {
 			continue;
 		}
-		e->hint = (unsigned)i;
-		if (e->isData) {
+		e->hint = 0; // reassigned in sorted order below
+		if (machine == 0x8664 && e->isData) {
+			// X64 data symbols are undecorated (no leading underscore).
+			strncpy(e->symName, e->name, sizeof(e->symName) - 1);
+			e->impName = xstrdup(e->name);
+		} else if (e->isData) {
 			// X86 data symbols carry a leading underscore in object files
 			// unless the name already starts with '?' (mangled data).
 			if (e->name[0] == '?') {
@@ -920,12 +1021,64 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	addDescriptorMembers(dllName, machine);
-	for (size_t i = 0; i < nExps; i++) {
-		if (exps[i].isOrdinal) {
-			continue;
+	// Emit import objects sorted by symbol name, matching LIB. The sort
+	// key is symName after prefix handling in emitImport's X86 path, but
+	// symName at this point is pre-prefix for code. Compute the key the
+	// same way emitImport will: X86 plain code gains "_"; everything
+	// else sorts by symName verbatim. Stable insertion sort.
+	{
+		Export **order = malloc((nExps ? nExps : 1) * sizeof(*order));
+		if (!order) {
+			fprintf(stderr, "def2lib: out of memory\n");
+			return 1;
 		}
-		emitImport(dllName, &exps[i], machine);
+		size_t nOrd = 0;
+		for (size_t i = 0; i < nExps; i++) {
+			if (!exps[i].isOrdinal) {
+				order[nOrd++] = &exps[i];
+			}
+		}
+		// Build sort keys.
+		char **keys = malloc((nOrd ? nOrd : 1) * sizeof(*keys));
+		if (!keys) {
+			fprintf(stderr, "def2lib: out of memory\n");
+			free(order);
+			return 1;
+		}
+		for (size_t i = 0; i < nOrd; i++) {
+			Export *e = order[i];
+			if (machine != 0x8664 && !e->isData && e->symName[0] != '?') {
+				char buf[1040];
+				snprintf(buf, sizeof(buf), "_%s", e->symName);
+				keys[i] = xstrdup(buf);
+			} else {
+				keys[i] = xstrdup(e->symName);
+			}
+		}
+		for (size_t i = 1; i < nOrd; i++) {
+			Export *v = order[i];
+			char *vk = keys[i];
+			size_t j = i;
+			while (j > 0 && strcmp(keys[j - 1], vk) > 0) {
+				order[j] = order[j - 1];
+				keys[j] = keys[j - 1];
+				j--;
+			}
+			order[j] = v;
+			keys[j] = vk;
+		}
+		for (size_t i = 0; i < nOrd; i++) {
+			order[i]->hint = (unsigned)i;
+		}
+		addDescriptorMembers(dllName, machine);
+		for (size_t i = 0; i < nOrd; i++) {
+			emitImport(dllName, order[i], machine);
+		}
+		for (size_t i = 0; i < nOrd; i++) {
+			free(keys[i]);
+		}
+		free(keys);
+		free(order);
 	}
 
 	FILE *out = stdout;

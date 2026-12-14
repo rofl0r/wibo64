@@ -65,8 +65,22 @@ typedef struct MEMORYSTATUS {
 	SIZE_T dwAvailVirtual;
 } MEMORYSTATUS, *LPMEMORYSTATUS;
 
+typedef struct MEMORYSTATUSEX {
+	DWORD dwLength;
+	DWORD dwMemoryLoad;
+	ULONGLONG ullTotalPhys;
+	ULONGLONG ullAvailPhys;
+	ULONGLONG ullTotalPageFile;
+	ULONGLONG ullAvailPageFile;
+	ULONGLONG ullTotalVirtual;
+	ULONGLONG ullAvailVirtual;
+	ULONGLONG ullAvailExtendedVirtual;
+} MEMORYSTATUSEX, *LPMEMORYSTATUSEX;
+
 BOOL WINAPI IsBadReadPtr(LPCVOID lp, UINT_PTR ucb);
 BOOL WINAPI IsBadWritePtr(LPVOID lp, UINT_PTR ucb);
+BOOL WINAPI IsBadStringPtrA(LPCSTR lp, UINT_PTR ucchMax);
+BOOL WINAPI IsBadStringPtrW(LPCWSTR lp, UINT_PTR ucchMax);
 LPSTR WINAPI lstrcpynA(LPSTR lpString1, LPCSTR lpString2, int iMaxLength);
 ATOM WINAPI FindAtomA(LPCSTR lpString);
 ATOM WINAPI FindAtomW(LPCWSTR lpString);
@@ -96,6 +110,7 @@ HGLOBAL WINAPI GlobalFree(HGLOBAL hMem);
 HGLOBAL WINAPI GlobalReAlloc(HGLOBAL hMem, SIZE_T dwBytes, UINT uFlags);
 UINT WINAPI GlobalFlags(HGLOBAL hMem);
 void WINAPI GlobalMemoryStatus(LPMEMORYSTATUS lpBuffer);
+BOOL WINAPI GlobalMemoryStatusEx(LPMEMORYSTATUSEX lpBuffer);
 
 HLOCAL WINAPI LocalAlloc(UINT uFlags, SIZE_T uBytes);
 HLOCAL WINAPI LocalFree(HLOCAL hMem);

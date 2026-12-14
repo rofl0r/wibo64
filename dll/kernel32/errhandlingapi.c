@@ -2022,6 +2022,12 @@ void WINAPI RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD 
 	reportUnhandledException(&record);
 }
 
+// Host-side entry for the ntdll RtlCaptureContext forward (dll/ntdll.c).
+// ctrl flow: ntdll thunk -> here. The guest caller record is innermost.
+void kernel32_captureContext(GUEST_PTR ContextRecord) {
+	RtlCaptureContext((PCONTEXT)ContextRecord);
+}
+
 void WINAPI RtlCaptureContext(PCONTEXT ContextRecord) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("RtlCaptureContext(%p)\n", (void *)(uintptr_t)ContextRecord);

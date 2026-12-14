@@ -422,6 +422,10 @@ typedef struct _PEB {
 	GUEST_PTR ProcessParameters;
 	GUEST_PTR Reserved4[3];
 	GUEST_PTR AtlThunkSListPtr;
+	// Reserved4[1] (offset 0x30 on x64, 0x18 on x86) is ProcessHeap in the
+	// real PEB. Wine DLLs read it directly (ucrtbase msvcrt_init_heap).
+	// kernel32/heapapi.c publishes GetProcessHeap() there. Access it as
+	// peb->Reserved4[1]; sizeof(PEB) is unchanged.
 	GUEST_PTR Reserved5;
 	ULONG Reserved6;
 	GUEST_PTR Reserved7;

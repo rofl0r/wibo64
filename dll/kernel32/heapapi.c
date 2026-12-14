@@ -21,6 +21,12 @@ static void ensureProcessHeapInitializedOnce(void) {
 	record->isProcessHeap = true;
 	g_processHeapRecord = record;
 	g_processHeapHandle = Handles_alloc(wibo_handles(), &record->base, 0, 0);
+	// Publish ProcessHeap at its real PEB offset (Reserved4[1]: 0x30 on
+	// x64, 0x18 on x86). Wine ucrtbase reads it directly instead of calling
+	// GetProcessHeap(); a zero there makes its DllMain fail.
+	if (wibo_processPeb) {
+		wibo_processPeb->Reserved4[1] = (GUEST_PTR)(uintptr_t)g_processHeapHandle;
+	}
 }
 
 static void ensureProcessHeapInitialized(void) { pthread_once(&g_processHeapInitOnce, ensureProcessHeapInitializedOnce); }

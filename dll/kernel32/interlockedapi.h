@@ -20,3 +20,4 @@ long long WINAPI InterlockedCompareExchange64(long long volatile *Destination, l
 void WINAPI InitializeSListHead(PSLIST_HEADER ListHead);
 PSLIST_ENTRY WINAPI InterlockedPushEntrySList(PSLIST_HEADER ListHead, PSLIST_ENTRY ListEntry);
 PSLIST_ENTRY WINAPI InterlockedPopEntrySList(PSLIST_HEADER ListHead);
+PSLIST_ENTRY WINAPI InterlockedFlushSList(PSLIST_HEADER ListHead);

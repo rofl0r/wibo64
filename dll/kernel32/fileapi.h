@@ -118,6 +118,10 @@ BOOL WINAPI GetFileInformationByHandle(HANDLE hFile, LPBY_HANDLE_FILE_INFORMATIO
 BOOL WINAPI GetFileInformationByHandleEx(HANDLE hFile, int fileInformationClass, LPVOID lpFileInformation,
 										 DWORD dwBufferSize);
 DWORD WINAPI GetFileType(HANDLE hFile);
+DWORD WINAPI SearchPathA(LPCSTR lpPath, LPCSTR lpFileName, LPCSTR lpExtension, DWORD nBufferLength, LPSTR lpBuffer,
+						 LPSTR *lpFilePart);
+DWORD WINAPI SearchPathW(LPCWSTR lpPath, LPCWSTR lpFileName, LPCWSTR lpExtension, DWORD nBufferLength, LPWSTR lpBuffer,
+						 LPWSTR *lpFilePart);
 LONG WINAPI CompareFileTime(const FILETIME *lpFileTime1, const FILETIME *lpFileTime2);
 BOOL WINAPI GetVolumeInformationA(LPCSTR lpRootPathName, LPSTR lpVolumeNameBuffer, DWORD nVolumeNameSize,
 								  LPDWORD lpVolumeSerialNumber, LPDWORD lpMaximumComponentLength,

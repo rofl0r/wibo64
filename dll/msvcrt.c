@@ -1024,6 +1024,50 @@ LONG CDECL msvcrt_strtol(LPCSTR str, GUEST_PTR *end, int base) {
 	return value;
 }
 
+long long CDECL msvcrt__strtoi64(LPCSTR str, GUEST_PTR *end, int base) {
+	HOST_CONTEXT_GUARD();
+	char *localEnd = NULL;
+	long long value = strtoll(str, &localEnd, base);
+	if (end) {
+		*end = toGuestPtr(localEnd);
+	}
+	return value;
+}
+
+unsigned long long CDECL msvcrt__strtoui64(LPCSTR str, GUEST_PTR *end, int base) {
+	HOST_CONTEXT_GUARD();
+	char *localEnd = NULL;
+	unsigned long long value = strtoull(str, &localEnd, base);
+	if (end) {
+		*end = toGuestPtr(localEnd);
+	}
+	return value;
+}
+
+long long CDECL msvcrt__wcstoi64(const uint16_t *str, GUEST_PTR *end, int base) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	char *localEnd = NULL;
+	long long value = strtoll(narrow, &localEnd, base);
+	if (end) {
+		*end = toGuestPtr(str + (narrow ? (size_t)(localEnd - narrow) : 0));
+	}
+	free(narrow);
+	return value;
+}
+
+unsigned long long CDECL msvcrt__wcstoui64(const uint16_t *str, GUEST_PTR *end, int base) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	char *localEnd = NULL;
+	unsigned long long value = strtoull(narrow, &localEnd, base);
+	if (end) {
+		*end = toGuestPtr(str + (narrow ? (size_t)(localEnd - narrow) : 0));
+	}
+	free(narrow);
+	return value;
+}
+
 // Radix 10 writes a minus sign for negative values. Other radices use the bit pattern, as the MS CRT does.
 static char *formatInteger(unsigned long long mag, bool negative, LPSTR buffer, int radix) {
 	if (radix < 2 || radix > 36) {
@@ -1054,6 +1098,74 @@ char *CDECL msvcrt__itoa(int value, LPSTR buffer, int radix) {
 		return formatInteger(-(long long)value, true, buffer, radix);
 	}
 	return formatInteger((unsigned int)value, false, buffer, radix);
+}
+
+// *_s variants: return 0 on success. NULL buffer, zero size, or a radix
+// outside 2..36 returns EINVAL and sets errno. A buffer too small for the
+// result returns ERANGE, sets errno, and leaves buffer[0] as NUL.
+static int itoaSResult(char *tmp, LPSTR buffer, SIZE_T size) {
+	size_t len = strlen(tmp);
+	if (len + 1 > size) {
+		if (buffer && size > 0) {
+			buffer[0] = '\0';
+		}
+		errno = ERANGE;
+		return ERANGE;
+	}
+	memcpy(buffer, tmp, len + 1);
+	return 0;
+}
+
+static int checkItoaSArgs(LPSTR buffer, SIZE_T size, int radix) {
+	if (!buffer || size == 0 || radix < 2 || radix > 36) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	return 0;
+}
+
+int CDECL msvcrt__itoa_s(int value, LPSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs(buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char tmp[34];
+	msvcrt__itoa(value, tmp, radix);
+	return itoaSResult(tmp, buffer, size);
+}
+
+int CDECL msvcrt__ltoa_s(LONG value, LPSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs(buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char tmp[34];
+	msvcrt__ltoa(value, tmp, radix);
+	return itoaSResult(tmp, buffer, size);
+}
+
+int CDECL msvcrt__i64toa_s(long long value, LPSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs(buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char tmp[66];
+	msvcrt__i64toa(value, tmp, radix);
+	return itoaSResult(tmp, buffer, size);
+}
+
+int CDECL msvcrt__ui64toa_s(unsigned long long value, LPSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs(buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char tmp[66];
+	msvcrt__ui64toa(value, tmp, radix);
+	return itoaSResult(tmp, buffer, size);
 }
 
 char *CDECL msvcrt__ltoa(LONG value, LPSTR buffer, int radix) {
@@ -5598,6 +5710,65 @@ LPWSTR CDECL msvcrt__itow(int value, LPWSTR buf, int radix) {
 	return widenNumberResult(buf, narrow);
 }
 
+// Wide *_s variants. Same error contract as the narrow helpers above;
+// size counts wide characters including the NUL.
+static int itowSResult(const char *narrow, LPWSTR buffer, SIZE_T size) {
+	size_t len = strlen(narrow);
+	if (len + 1 > size) {
+		if (buffer && size > 0) {
+			buffer[0] = L'\0';
+		}
+		errno = ERANGE;
+		return ERANGE;
+	}
+	widenNumberResult(buffer, narrow);
+	return 0;
+}
+
+int CDECL msvcrt__itow_s(int value, LPWSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs((LPSTR)buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char narrow[34];
+	msvcrt__itoa(value, narrow, radix);
+	return itowSResult(narrow, buffer, size);
+}
+
+int CDECL msvcrt__ltow_s(LONG value, LPWSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs((LPSTR)buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char narrow[34];
+	msvcrt__ltoa(value, narrow, radix);
+	return itowSResult(narrow, buffer, size);
+}
+
+int CDECL msvcrt__i64tow_s(long long value, LPWSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs((LPSTR)buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char narrow[66];
+	msvcrt__i64toa(value, narrow, radix);
+	return itowSResult(narrow, buffer, size);
+}
+
+int CDECL msvcrt__ui64tow_s(unsigned long long value, LPWSTR buffer, SIZE_T size, int radix) {
+	HOST_CONTEXT_GUARD();
+	int rc = checkItoaSArgs((LPSTR)buffer, size, radix);
+	if (rc) {
+		return rc;
+	}
+	char narrow[66];
+	msvcrt__ui64toa(value, narrow, radix);
+	return itowSResult(narrow, buffer, size);
+}
+
 LPWSTR CDECL msvcrt__ltow(long value, LPWSTR buf, int radix) {
 	HOST_CONTEXT_GUARD();
 	char narrow[34];
@@ -6454,13 +6625,33 @@ int CDECL msvcrt__wcsnicmp(LPCWSTR a, LPCWSTR b, SIZE_T count) {
 long CDECL msvcrt_wcstol(LPCWSTR str, LPWSTR *end, int radix) {
 	HOST_CONTEXT_GUARD();
 	char *narrow = wstr_to_ascii(str, SIZE_MAX);
-	char *narrowEnd = NULL;
-	long value = strtol(narrow, &narrowEnd, radix);
+	char *localEnd = NULL;
+	bool overflow;
+	LONG value = strtolClamped(narrow, &localEnd, radix, &overflow);
+	if (overflow) {
+		errno = ERANGE;
+	}
 	if (end) {
-		*end = (LPWSTR)(str + (narrowEnd - narrow));
+		*end = (LPWSTR)(str + (narrow ? (size_t)(localEnd - narrow) : 0));
 	}
 	free(narrow);
 	return value;
+}
+
+ULONG CDECL msvcrt_wcstoul(LPCWSTR str, LPWSTR *end, int radix) {
+	HOST_CONTEXT_GUARD();
+	char *narrow = wstr_to_ascii(str, SIZE_MAX);
+	char *localEnd = NULL;
+	unsigned long long value = strtoull(narrow, &localEnd, radix);
+	if (value > 0xFFFFFFFFull) {
+		errno = ERANGE;
+		value = 0xFFFFFFFFull;
+	}
+	if (end) {
+		*end = (LPWSTR)(str + (narrow ? (size_t)(localEnd - narrow) : 0));
+	}
+	free(narrow);
+	return (ULONG)value;
 }
 
 int CDECL msvcrt_isupper(int ch) {
