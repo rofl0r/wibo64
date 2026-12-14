@@ -186,9 +186,9 @@ It serves the bundled DLLs, and any children it spawns, from memory.
   (i686 host, and x86_64 host with `wibo32`) and in Win64 guests
   (`wibo64`). `RaiseException` and guest faults are dispatched to
   handlers. A handler that returns `ExceptionContinueExecution` resumes
-  the guest. `ExceptionContinueSearch` moves to the next frame. Any
-  other disposition, including `NestedException` and `CollidedUnwind`,
-  is treated as unhandled.
+  the guest. `ExceptionContinueSearch` moves to the next frame.
+  `NestedException` is treated as unhandled. Exit unwinds and collided
+  unwinds are supported on both widths.
   - 32-bit guests walk the FS:[0] chain. Frames past the innermost
     host-to-guest boundary are not searched. Windows would search them,
     so a handler in a guest caller of host code is skipped.
@@ -199,9 +199,10 @@ It serves the bundled DLLs, and any children it spawns, from memory.
     returns `EXCEPTION_EXECUTE_HANDLER` unwinds to its `__except`
     block (see below).
   - Win64 resume restores the integer and control registers from the
-    handler's `CONTEXT`. XMM and MXCSR state is not restored.
-  - A `RaiseException` continued with a changed context is treated as
-    unhandled. Redirecting would discard the host frame of the call.
+    handler's `CONTEXT`, plus XMM and MXCSR on the fault path. XMM
+    state captured from a call record is best-effort.
+  - A `RaiseException` continued with a changed context lands at the
+    edited context. The host frame of the call is discarded.
   - Win64 `RtlUnwind` and `RtlUnwindEx` unwind to a target frame.
     `__C_specific_handler` runs `__finally` funclets innermost first
     with `AbnormalTermination` set, then the target `__except` scope
@@ -215,8 +216,10 @@ It serves the bundled DLLs, and any children it spawns, from memory.
     - A host fault unwinds on the 64 KB alternate signal stack, and so
       do the `__finally` funclets it runs. A fault inside one of them
       is fatal.
-    - Exit unwinds (`RtlUnwindEx` with a NULL target frame) are fatal.
-      `EXCEPTION_COLLIDED_UNWIND` is not handled.
+    - Exit unwinds (`RtlUnwindEx` with a NULL target frame) unwind
+      every frame, then terminate the thread. Collided unwinds (a
+      nested `RtlUnwindEx` from inside an unwind handler) are
+      supported and win over the outer unwind.
     - `RtlUnwindEx` from host code uses the innermost guest call as its
       origin. The walk may then start from the wrong frame.
     - 32-bit guests unwind by walking the EBP chain. A frame without
@@ -226,23 +229,27 @@ It serves the bundled DLLs, and any children it spawns, from memory.
       call and the enclosing host-to-guest boundary without running
       their cleanup. A host frame that holds a lock is skipped.
     - 32-bit landing restores ESP, EBP, EIP, and EAX. EBX, ESI, and EDI
-      are restored approximately from the link record, and EFLAGS is
-      not restored.
+      are restored approximately from the link record. EFLAGS is the
+      fixed landing word 0x202, except on a redirected raise landing,
+      which applies the handler's edited EFlags.
     - Handlers below the target receive `EXCEPTION_UNWINDING`. A
       handler that returns anything other than `ExceptionContinueSearch`
-      is fatal, as is a nested `RtlUnwindEx` during an unwind. The
-      target's own handler is not called.
-  - C++ `throw`/`catch` (`__CxxFrameHandler3`) is not supported.
+      is fatal. A nested `RtlUnwindEx` during an unwind is a collided
+      unwind and lands directly. The target's own handler is not called.
+  - C++ `throw`/`catch` works through the guest's own frame handler
+    on Win64 (`__CxxFrameHandler3`/`4`) and through wibo's PE32
+    implementations. A PE32 FuncInfo with an IP-to-state map aborts;
+    no i386 compiler output checked so far emits one.
 - An unhandled exception (a guest fault or `RaiseException`) calls the
-  `SetUnhandledExceptionFilter` filter. It prints
+  installed top-level filter. With no filter it prints
   `wibo: unhandled exception <code> at <address>` to stderr and exits
-  with the low byte of the code. The filter's return value is ignored.
-  `AddVectoredExceptionHandler` handlers are not called, and
-  `ContextRecord` is passed as NULL.
+  with the low byte of the code. Vectored exception and continue
+  handlers run before the SEH search on both widths.
 - Host faults (SIGSEGV, SIGBUS, SIGILL, SIGFPE) are reported only on
   the main thread, which has an alternate signal stack. Other threads
   report on their own stack.
-- `UnhandledExceptionFilter` is still a stub.
+- Delay-load imports (`__delayLoadHelper2`) are not implemented.
+  Guests that delay-load a DLL fail when the helper is called.
 - Process exit codes are 8 bits wide on Linux. `GetExitCodeProcess`
   returns the low byte, so a process that dies from an access
   violation reports 5. Windows and Wine report `0xC0000005`.

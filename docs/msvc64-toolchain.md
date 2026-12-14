@@ -90,23 +90,33 @@ manifest URLs with hash verification.
 
 ## Which compiler runs where
 
-`wibo64` runs PE32+ guests. It cannot run the x64 `cl.exe`
-in this tree yet: `cl.exe` imports MSVC CRT symbols that wibo
-does not provide (for example `_initialize_onexit_table` from
-`api-ms-win-crt-runtime-l1-1-0.dll`). The missing import aborts
-the load before `cl` prints anything.
+`wibo64` runs PE32+ guests. The x64 `cl.exe`, `link.exe`, `lib.exe`
+and `dumpbin.exe` in this tree run under `wibo64` as guests, with
+the Wine 11.23 `ucrtbase.dll` copied beside `cl.exe`: the tree
+ships no genuine `ucrtbase.dll`, and wibo rewrites
+`api-ms-win-crt-*` imports to `ucrtbase.dll` before searching the
+disk, so genuine `api-ms-*` DLLs beside the exe do not help. The
+genuine `vcruntime140.dll`/`msvcp140.dll` stay beside the tools.
+Several `ntdll`/`kernel32` gaps that blocked this were closed in
+`e1f0b4a` (see `docs/translate-to-c-handover.md` session update 6).
+A local launcher script beside this checkout sets `INCLUDE`, `LIB`
+and `PATH` and runs a tool through `wibo64`; it is untracked and
+not part of the repository.
 
-Two ways to use the toolchain today:
+Two ways to use the toolchain:
 
-1. Run it under Wine. This is the normal build path below.
-   Wine runs the real Microsoft compiler against the real
-   Microsoft libraries, so its output is genuine MSVC output.
-2. Use the compiler output (.obj files) as test input. Compile
+1. Run it under Wine. Wine runs the real Microsoft compiler
+   against the real Microsoft libraries, so its output is genuine
+   MSVC output. This stays the reference path for fixtures.
+2. Run it under `wibo64` as a guest (needs the Wine `ucrtbase.dll`
+   beside the tool and the `INCLUDE`/`LIB`/`PATH` setup below).
+   This proves wibo can host the toolchain itself.
+3. Use the compiler output (.obj files) as test input. Compile
    under Wine, then link and run the result under `wibo64`
    against wibo's own generated import libraries. This is the
    `test/msvc64/` path below.
 
-Option 2 is the point of the tree for this project. The
+Option 3 is the point of the tree for this project. The
 existing MinGW-built fixtures cannot produce MSVC codegen for
 PE32+ exception handling: MSVC `setjmp` on x64 is an intrinsic
 that stores a real frame establisher in the jump buffer, and

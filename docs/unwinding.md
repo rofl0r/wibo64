@@ -471,8 +471,12 @@ the fixtures; wibo does. See `test/test_veh.c` and
 
 ## Not yet implemented
 
-- None in unwind dispatch. Remaining EH limits are in the per-width lists
-  above (frame-pointer walk, register restore, capture context).
+- Delay-load imports (`__delayLoadHelper2`, `src/loader.c`) are not
+  implemented. A guest that delay-loads a DLL has no helper to bind
+  its IAT on first call.
+- None in unwind dispatch itself. Remaining EH limits are in the
+  per-width lists above (frame-pointer walk, register restore,
+  capture context).
 
 ## Verification
 

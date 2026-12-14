@@ -122,11 +122,16 @@ CI jobs `macos-*` in `.github/workflows/ci.yml` are the only real check for thes
 - `dll/kernel32/fileapi.c`: share-mode verification (line ~1241) and access checks
   (lines ~1721, 1749, 1771, 1836, 2012).
 - `dll/kernel32/winbase.c:1551`: `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
-- `dll/kernel32/libloaderapi.c:308`: `dwFlags` for `LoadLibrary*` is not handled.
+- `dll/kernel32/libloaderapi.c`: `LoadLibraryEx` `dwFlags` resource-only
+  bits (`AS_DATAFILE`, `AS_IMAGE_RESOURCE`, `AS_DATAFILE_EXCLUSIVE`) and
+  `DONT_RESOLVE_DLL_REFERENCES` are handled; search-path modifiers and
+  other bits are accepted and ignored.
 - `dll/kernel32/processthreadsapi.c`: abandoned-mutex handling (line ~127), current
   thread handle behaviour (~466, ~531), access rights passed as `0 /* TODO */`
   (~550, ~703, ~705), and `lpStartupInfo` for `CreateProcess` (~732).
-- `dll/ntdll.c:601`: `NtQueryInformationFile` info classes are unsupported.
+- `dll/ntdll.c`: `NtQueryInformationFile` supports `FileBasicInformation`,
+  `FileStandardInformation`, `FilePositionInformation` and
+  `FileNameInformation`; other classes return `STATUS_INVALID_INFO_CLASS`.
 - `dll/rpcrt4.h:34`: `#ifndef __x86_64__ // TODO`.
 
 ## Known issues and limitations (consolidated)
@@ -176,12 +181,14 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
 ### Loader, files, processes, and system APIs
 
 - Delay-load imports are not implemented (`__delayLoadHelper2`).
-- `LoadLibrary*` `dwFlags` are not handled.
+- `LoadLibraryEx` handles the resource-only bits and
+  `DONT_RESOLVE_DLL_REFERENCES`; other `dwFlags` bits are accepted
+  and ignored.
 - File share-mode verification and several access checks are TODOs in
   `dll/kernel32/fileapi.c`. `SetFileAttributesA` is a no-op that returns
   success, and `SetFileTime` does not support creation time.
-- `NtQueryInformationFile` returns `STATUS_INVALID_INFO_CLASS` for unsupported
-  info classes.
+- `NtQueryInformationFile` implements the four basic classes listed above;
+  any other class returns `STATUS_INVALID_INFO_CLASS`.
 - `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
 - Process/thread TODOs remain: abandoned-mutex handling, current-thread
   handle behavior, access rights recorded as `0`, and `lpStartupInfo` ignored
@@ -368,3 +375,48 @@ emitting shape known), the `lea ebp/esp` anomaly (does not
 reproduce), macOS (needs a real run), and the def2lib nit in
 `tools/def2lib.c` (member 2 `.idata$6` reloc pointer alias and
 m0 symbol order differ from LIB; linkers accept both).
+
+## Session update 6 (MSVC x64 toolchain under wibo64)
+
+Done on `translate-to-c` (`e1f0b4a`):
+
+- The MSVC 14.29.30133 x64 toolchain runs under `wibo64` with the
+  Wine 11.23 `ucrtbase.dll` copied beside `cl.exe` (the tree ships
+  no genuine ucrtbase; wibo rewrites `api-ms-win-crt-*` to
+  `ucrtbase.dll`). `cl /EHsc` compiles and links hello-world,
+  `dumpbin /HEADERS` and `cl /?` work. `docs/msvc64-toolchain.md`
+  describes setup; the launch script and toolchain tree stay
+  untracked and out of git.
+- Fixes landed in that chain: `__wine_dbg_*` under `WIBO_WINE_COMPAT`
+  (default on), PEB `ProcessHeap` published eagerly before guest
+  load, `IsBadStringPtrA/W` (NULL-only), ETW stubs, `*_itoa_s`
+  family, `wcstol`/`wcstoul` clamp fixes, `_strtoi64` family,
+  `GetModuleHandleExA`, `NtCreateFile`/`NtClose` (forwarded through
+  `CreateFileA`), a real `NtQueryDirectoryFile` for classes 1/2/3
+  (Wine returns `STATUS_NOT_IMPLEMENTED`; c1 needs real enumeration
+  or every source lookup fails with C1083), `SearchPathA/W`,
+  `RtlCreate/Free/InitUnicodeString`, ntdll forwards for
+  `_setjmp`/`_setjmpex`/`longjmp`/`_vsnprintf`/`RtlUnwind`/
+  `RtlUnwindEx`/`RtlCaptureContext`/`RtlPcToFileHeader` (single host
+  definition in kernel32, declared in ntdll.h),
+  `GetNativeSystemInfo`, `GlobalMemoryStatusEx`,
+  `OpenSemaphoreA/W`, `SwitchToThread`, `FreeLibraryAndExitThread`,
+  `CoCreateGuid`/`UuidCreate`, `VariantInit`/`VariantClear` with
+  oleaut32 ordinals 8/9, `InterlockedFlushSList`.
+- `LoadLibraryEx` resource-only loads (`AS_DATAFILE`,
+  `AS_IMAGE_RESOURCE`, `AS_DATAFILE_EXCLUSIVE`): map with no
+  relocations, imports, TLS or `DllMain`; distinct handle per load;
+  kept out of the module maps; `FreeLibrary` is a no-op. This is
+  what lets `cl.exe` load `1033/clui.dll` (passed flags `0x3c`).
+  `DONT_RESOLVE_DLL_REFERENCES` maps executable but skips resolve
+  and `DllMain`.
+- `def2lib` x64 support verified byte-wise against LIB.EXE 14.29:
+  no optional header on descriptor objects, reloc type 3, x64
+  `@comp.id`, 8-byte thunk sections, even-padded `.idata$6`,
+  case-preserved descriptor base, undecorated nameType1 short
+  imports, members sorted by symbol name with hints in sorted
+  order. MSVC64 LINK hello test passes with def2lib output.
+
+Still open: delay-load imports, the defensive IP-to-state abort
+(reserved), macOS (needs a real run), and the def2lib member-2
+reloc-pointer alias nit (linkers accept the zero we write).
