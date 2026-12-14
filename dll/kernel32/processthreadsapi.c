@@ -462,11 +462,38 @@ BOOL WINAPI TlsSetValue(DWORD dwTlsIndex, LPVOID lpTlsValue) {
 	return TRUE;
 }
 
+// Resolves a thread handle, accepting the pseudo current-thread handle
+// via the thread-local current object. Returns a new reference or NULL.
+static ThreadObject *threadObjectForHandle(HANDLE hThread) {
+	if (kernel32_isPseudoCurrentThreadHandle(hThread)) {
+		if (!g_currentThreadObject) {
+			return NULL;
+		}
+		ObjectBase_ref(&g_currentThreadObject->base.base);
+		return g_currentThreadObject;
+	}
+	return (ThreadObject *)Handles_getAs(wibo_handles(), hThread, ObjectType_Thread, NULL);
+}
+
+DWORD WINAPI SuspendThread(HANDLE hThread) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SuspendThread(%p)\n", hThread);
+	ThreadObject *obj = threadObjectForHandle(hThread);
+	if (!obj) {
+		kernel32_setLastError(ERROR_INVALID_HANDLE);
+		return (DWORD)-1;
+	}
+	pthread_mutex_lock(&obj->base.m);
+	DWORD previous = obj->suspendCount++;
+	pthread_mutex_unlock(&obj->base.m);
+	ObjectBase_unref(&obj->base.base);
+	return previous;
+}
+
 DWORD WINAPI ResumeThread(HANDLE hThread) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("ResumeThread(%p)\n", hThread);
-	// TODO: behavior with current thread handle?
-	ThreadObject *obj = (ThreadObject *)Handles_getAs(wibo_handles(), hThread, ObjectType_Thread, NULL);
+	ThreadObject *obj = threadObjectForHandle(hThread);
 	if (!obj) {
 		kernel32_setLastError(ERROR_INVALID_HANDLE);
 		return (DWORD)-1;
@@ -585,7 +612,7 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwSt
 		*lpThreadId = (DWORD)((uintptr_t)obj->thread & 0xffffffffu);
 	}
 
-	return Handles_alloc(wibo_handles(), &obj->base.base, 0 /* TODO */, 0);
+	return Handles_alloc(wibo_handles(), &obj->base.base, THREAD_ALL_ACCESS, 0);
 }
 
 // Terminates the current thread with dwExitCode, running the DLL detach
@@ -749,9 +776,11 @@ BOOL WINAPI CreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSECU
 		lpProcessInformation->dwProcessId = (DWORD)obj->pid;
 		lpProcessInformation->dwThreadId = (DWORD)obj->pid; // Use the process ID as the thread ID
 		ObjectBase_ref(&obj->base.base);
-		lpProcessInformation->hProcess = Handles_alloc(wibo_handles(), &obj->base.base, 0 /* TODO: access */, 0);
-		// Give hThread a process handle for now
-		lpProcessInformation->hThread = Handles_alloc(wibo_handles(), &obj->base.base, 0 /* TODO: access */, 0);
+		lpProcessInformation->hProcess = Handles_alloc(wibo_handles(), &obj->base.base, PROCESS_ALL_ACCESS, 0);
+		// Give hThread a process handle for now (type mismatch kept;
+		// access mask is the thread mask so same-access duplication
+		// and waits behave as guests expect).
+		lpProcessInformation->hThread = Handles_alloc(wibo_handles(), &obj->base.base, THREAD_ALL_ACCESS, 0);
 	} else {
 		ObjectBase_unref(&obj->base.base);
 	}

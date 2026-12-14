@@ -44,13 +44,13 @@ BOOL WINAPI DuplicateHandle(HANDLE hSourceProcessHandle, HANDLE hSourceHandle, H
 	Handles *handles = wibo_handles();
 	if (kernel32_isPseudoCurrentProcessHandle(hSourceHandle)) {
 		ProcessObject *po = ProcessObject_alloc(getpid(), -1, false);
-		HANDLE handle = Handles_alloc(handles, &po->base.base, 0, 0);
+		HANDLE handle = Handles_alloc(handles, &po->base.base, PROCESS_ALL_ACCESS, 0);
 		DEBUG_LOG("DuplicateHandle: created process handle for current process -> %p\n", handle);
 		*lpTargetHandle = handle;
 		return TRUE;
 	} else if (kernel32_isPseudoCurrentThreadHandle(hSourceHandle)) {
 		ThreadObject *th = ThreadObject_alloc(pthread_self());
-		HANDLE handle = Handles_alloc(handles, &th->base.base, 0, 0);
+		HANDLE handle = Handles_alloc(handles, &th->base.base, THREAD_ALL_ACCESS, 0);
 		DEBUG_LOG("DuplicateHandle: created thread handle for current thread -> %p\n", handle);
 		*lpTargetHandle = handle;
 		return TRUE;
