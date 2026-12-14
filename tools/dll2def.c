@@ -1,7 +1,7 @@
 /*
- * gendef: writes a module-definition file for a DLL from its PE export table.
+ * dll2def: writes a module-definition file for a DLL from its PE export table.
  *
- * Usage: gendef <dll> [--out FILE]
+ * Usage: dll2def <dll> [--out FILE]
  *
  * The .def lists every named export. An export whose RVA lands outside the
  * executable sections (.text) is marked DATA, so LIB.EXE builds the import
@@ -65,12 +65,12 @@ int main(int argc, char **argv) {
 		} else if (!dllPath) {
 			dllPath = argv[i];
 		} else {
-			fprintf(stderr, "usage: gendef <dll> [--out FILE]\n");
+			fprintf(stderr, "usage: dll2def <dll> [--out FILE]\n");
 			return 2;
 		}
 	}
 	if (!dllPath) {
-		fprintf(stderr, "usage: gendef <dll> [--out FILE]\n");
+		fprintf(stderr, "usage: dll2def <dll> [--out FILE]\n");
 		return 2;
 	}
 
@@ -89,7 +89,7 @@ int main(int argc, char **argv) {
 	}
 	unsigned char *data = malloc((size_t)fsize);
 	if (!data) {
-		fprintf(stderr, "gendef: out of memory\n");
+		fprintf(stderr, "dll2def: out of memory\n");
 		fclose(fh);
 		return 1;
 	}
@@ -102,13 +102,13 @@ int main(int argc, char **argv) {
 	fclose(fh);
 
 	if (fsize < 0x40 || rd16(data, 0) != 0x5A4D) {
-		fprintf(stderr, "gendef: %s: not a PE file (no MZ)\n", dllPath);
+		fprintf(stderr, "dll2def: %s: not a PE file (no MZ)\n", dllPath);
 		free(data);
 		return 1;
 	}
 	uint32_t peOff = rd32(data, 0x3C);
 	if (peOff + 24 > (uint32_t)fsize || rd32(data, peOff) != 0x00004550) {
-		fprintf(stderr, "gendef: %s: no PE signature\n", dllPath);
+		fprintf(stderr, "dll2def: %s: no PE signature\n", dllPath);
 		free(data);
 		return 1;
 	}
@@ -118,7 +118,7 @@ int main(int argc, char **argv) {
 	uint16_t magic = rd16(data, optOff);
 	int is64 = (magic == 0x20B);
 	if (magic != 0x10B && !is64) {
-		fprintf(stderr, "gendef: %s: bad optional header magic 0x%x\n", dllPath, magic);
+		fprintf(stderr, "dll2def: %s: bad optional header magic 0x%x\n", dllPath, magic);
 		free(data);
 		return 1;
 	}
@@ -126,14 +126,14 @@ int main(int argc, char **argv) {
 	uint32_t expRva = rd32(data, expDirOff);
 	uint32_t expSize = rd32(data, expDirOff + 4);
 	if (!expRva) {
-		fprintf(stderr, "gendef: %s: no export directory\n", dllPath);
+		fprintf(stderr, "dll2def: %s: no export directory\n", dllPath);
 		free(data);
 		return 1;
 	}
 
 	Section *secs = calloc(nsecs ? nsecs : 1, sizeof(*secs));
 	if (!secs) {
-		fprintf(stderr, "gendef: out of memory\n");
+		fprintf(stderr, "dll2def: out of memory\n");
 		free(data);
 		return 1;
 	}
@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
 
 	size_t expOff = rvaToOff(secs, nsecs, expRva);
 	if (expOff == (size_t)-1) {
-		fprintf(stderr, "gendef: %s: export directory out of range\n", dllPath);
+		fprintf(stderr, "dll2def: %s: export directory out of range\n", dllPath);
 		free(secs);
 		free(data);
 		return 1;
@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
 	// Map ordinal index -> name. Names are sorted by DLL convention, funcs by ordinal.
 	const char **nameByOrd = calloc(nFuncs ? nFuncs : 1, sizeof(*nameByOrd));
 	if (!nameByOrd) {
-		fprintf(stderr, "gendef: out of memory\n");
+		fprintf(stderr, "dll2def: out of memory\n");
 		if (outPath) {
 			fclose(out);
 		}

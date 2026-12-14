@@ -346,12 +346,19 @@ $(GENTRAMP): tools/gentramp.c | $(TOOLS_DIR)
 
 gentramp: $(GENTRAMP)
 
-GENDEF := $(TOOLS_DIR)/gendef
+DLL2DEF := $(TOOLS_DIR)/dll2def
 
-$(GENDEF): tools/gendef.c | $(TOOLS_DIR)
+$(DLL2DEF): tools/dll2def.c | $(TOOLS_DIR)
 	$(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -o $@ $<
 
-gendef: $(GENDEF)
+dll2def: $(DLL2DEF)
+
+DEF2LIB := $(TOOLS_DIR)/def2lib
+
+$(DEF2LIB): tools/def2lib.c | $(TOOLS_DIR)
+	$(HOSTCC) -std=gnu11 -O2 -Wall -Wextra -o $@ $<
+
+def2lib: $(DEF2LIB)
 
 
 $(VENDOR_DIR)/%.dll:
@@ -520,7 +527,10 @@ fixtures: $(addsuffix .fixtures,$(RUNTIMES))
 %.fixtures: FORCE
 	@$(MAKE) --no-print-directory BUILD_VARIANT=$* fixtures
 
-gendef: FORCE
+dll2def: FORCE
+	@$(MAKE) --no-print-directory BUILD_VARIANT=$(firstword $(RUNTIMES)) $@
+
+def2lib: FORCE
 	@$(MAKE) --no-print-directory BUILD_VARIANT=$(firstword $(RUNTIMES)) $@
 
 list-tests:
