@@ -13,6 +13,7 @@
 #include "internal.h"
 #include "kernel32.h"
 #include "kernel32_trampolines.h"
+#include "synchapi.h"
 #include "modules.h"
 #include "processes.h"
 #include "strutil.h"
@@ -125,7 +126,7 @@ static void threadCleanup(ThreadObject *obj) {
 	g_currentThreadObject = NULL;
 	wibo_notifyDllThreadDetach();
 	wibo_uninstallTebForCurrentThread();
-	// TODO: mark mutexes owned by this thread as abandoned
+	kernel32_markOwnedMutexesAbandoned();
 	pthread_cond_broadcast(&obj->base.cv);
 	WaitableObject_notifyWaiters(&obj->base, false);
 	ObjectBase_unref(&obj->base.base);

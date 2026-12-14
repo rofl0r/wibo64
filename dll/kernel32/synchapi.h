@@ -70,6 +70,8 @@ void WINAPI Sleep(DWORD dwMilliseconds);
 BOOL WINAPI SwitchToThread(void);
 HANDLE WINAPI CreateMutexA(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCSTR lpName);
 HANDLE WINAPI CreateMutexW(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCWSTR lpName);
+// Marks every mutex owned by the calling thread abandoned (thread exit).
+void kernel32_markOwnedMutexesAbandoned(void);
 BOOL WINAPI ReleaseMutex(HANDLE hMutex);
 HANDLE WINAPI CreateEventA(LPSECURITY_ATTRIBUTES lpEventAttributes, BOOL bManualReset, BOOL bInitialState,
 						   LPCSTR lpName);

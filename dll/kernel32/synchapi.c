@@ -375,6 +375,84 @@ BOOL WINAPI SwitchToThread(void) {
 	return FALSE;
 }
 
+// Marks every mutex the calling thread still owns as abandoned and wakes
+// its waiters. Called from threadCleanup on normal return and ExitThread.
+// Scans the handle table plus the namespace (named mutexes may have no
+// open handle copy), deduplicating by object.
+typedef struct {
+	MutexObject **items;
+	size_t count;
+	size_t cap;
+} MutexVec;
+
+static void mutexVecPush(MutexVec *vec, MutexObject *mu) {
+	if (vec->count == vec->cap) {
+		vec->cap = vec->cap ? vec->cap * 2 : 16;
+		vec->items = xrealloc(vec->items, vec->cap * sizeof(*vec->items));
+	}
+	vec->items[vec->count++] = mu;
+}
+
+static void collectNamespaceMutex(const void *key, size_t keylen, void *value, void *ctxp) {
+	(void)key;
+	(void)keylen;
+	Namespace_Entry *e = value;
+	if (e && e->obj && e->obj->type == ObjectType_Mutex) {
+		mutexVecPush((MutexVec *)ctxp, (MutexObject *)e->obj);
+	}
+}
+
+void kernel32_markOwnedMutexesAbandoned(void) {
+	pthread_t self = pthread_self();
+	MutexVec vec = {0};
+	Handles *handles = wibo_handles();
+	pthread_rwlock_rdlock(&handles->m);
+	for (size_t i = 0; i < handles->mSlots.len; i++) {
+		Handles_Entry *e = &handles->mSlots.data[i];
+		if (e->obj && e->obj->type == ObjectType_Mutex) {
+			mutexVecPush(&vec, (MutexObject *)e->obj);
+		}
+	}
+	pthread_rwlock_unlock(&handles->m);
+
+	Namespace *ns = &wibo_g_namespace;
+	pthread_rwlock_rdlock(&ns->m);
+	if (ns->table) {
+		hashmap_foreach(ns->table, collectNamespaceMutex, &vec);
+	}
+	pthread_rwlock_unlock(&ns->m);
+
+	for (size_t i = 0; i < vec.count; i++) {
+		MutexObject *mu = vec.items[i];
+		bool seen = false;
+		for (size_t j = 0; j < i; j++) {
+			if (vec.items[j] == mu) {
+				seen = true;
+				break;
+			}
+		}
+		if (seen) {
+			continue;
+		}
+		WaitableObject *w = &mu->base;
+		bool notify = false;
+		pthread_mutex_lock(&w->m);
+		if (mu->ownerValid && pthread_equal(mu->owner, self)) {
+			mu->ownerValid = false;
+			mu->recursionCount = 0;
+			mu->abandoned = true;
+			w->signaled = true;
+			notify = true;
+		}
+		pthread_mutex_unlock(&w->m);
+		if (notify) {
+			pthread_cond_broadcast(&w->cv);
+			WaitableObject_notifyWaiters(w, true);
+		}
+	}
+	free(vec.items);
+}
+
 typedef struct {
 	bool initialOwner;
 } MutexMakeArgs;
