@@ -120,7 +120,8 @@ CI jobs `macos-*` in `.github/workflows/ci.yml` are the only real check for thes
 
 - `src/loader.c`: delay-load imports bind on first call through
   `__delayLoadHelper`/`__delayLoadHelper2` in `dll/msvcrt.c`.
-  `__FUnloadDelayLoadedDLL`/`__HrLoadAllImportsForDll` are stubs.
+  `__FUnloadDelayLoadedDLL*`/`__HrLoadAllImportsForDll` implemented
+  (unload keeps the mapping resident; see dll/msvcrt.c).
 - `dll/kernel32/fileapi.c`: share-mode verification (line ~1241) and access checks
   (lines ~1721, 1749, 1771, 1836, 2012).
 - `dll/kernel32/winbase.c:1551`: `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
@@ -182,8 +183,10 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
 
 ### Loader, files, processes, and system APIs
 
-- Delay-load imports bind on first call. Unload/snap-load helpers
-  (`__FUnloadDelayLoadedDLL*`, `__HrLoadAllImportsForDll`) are stubs.
+- Delay-load imports bind on first call. Snap-load
+  (`__HrLoadAllImportsForDll`) and unload
+  (`__FUnloadDelayLoadedDLL*`) are implemented; unload keeps the
+  PE mapping resident in wibo, so rebinding sees a fresh module copy.
 - `LoadLibraryEx` handles the resource-only bits and
   `DONT_RESOLVE_DLL_REFERENCES`; other `dwFlags` bits are accepted
   and ignored.
