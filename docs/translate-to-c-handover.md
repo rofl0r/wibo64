@@ -338,3 +338,33 @@ Done on `translate-to-c`:
   session are the starting point.
 - Suites: MSVC 6 and 7.1 fixture suites pass. `make test` and
   `make wibo64.test` were re-run after the fixes (see below).
+
+
+## Session update 5 (tools, _XcptFilter dispatch)
+
+Done on `translate-to-c`:
+
+- `gendef` is now `dll2def` (rename, `d93a65e`). `def2lib` lives next
+  to it (`tools/def2lib.c`, `make def2lib`): it builds the COFF
+  import library from a `.def` without a Microsoft toolchain.
+  Data members byte-match LIB.EXE 6.0 output for genuine
+  MSVCRT.DLL and MSVCR71.DLL except timestamps; MSVC 6 LINK and
+  MSVC 7 LINK both link hello-world against its output.
+- `_XcptFilter` dispatches on its first argument, matching
+  genuine MSVCRT 6.0 / MSVCR71 (`4f654b9`). Wine dispatches on
+  the record code; the fixture pins the genuine behaviour, so
+  those cases fail under Wine by design. A NULL record
+  dispatches on the first argument. SIG_DFL and no-entry cases
+  fall through to `UnhandledExceptionFilter`.
+- Suites pass: `wibo32.test`, `wibo64.test`, MSVC 6 (10/10),
+  MSVC 64. The i686 musl build passes except the known host
+  localeconv limitation (not a wibo bug).
+- Repo-root `msvcrt.lib` / `msvcr71.lib` are still the
+  gendef+LIB.EXE versions (untracked). Regenerate with
+  dll2def+def2lib when convenient. No binaries are committed.
+
+Still open: the defensive IP-to-state abort (reserved, no
+emitting shape known), the `lea ebp/esp` anomaly (does not
+reproduce), macOS (needs a real run), and the def2lib nit in
+`tools/def2lib.c` (member 2 `.idata$6` reloc pointer alias and
+m0 symbol order differ from LIB; linkers accept both).
