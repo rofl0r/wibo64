@@ -124,7 +124,8 @@ CI jobs `macos-*` in `.github/workflows/ci.yml` are the only real check for thes
   (unload keeps the mapping resident; see dll/msvcrt.c).
 - `dll/kernel32/fileapi.c`: share-mode verification (line ~1241) and access checks
   (lines ~1721, 1749, 1771, 1836, 2012).
-- `dll/kernel32/winbase.c:1551`: `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
+- `dll/kernel32/winnls.c`: en-US collation comparator shared by
+  CompareString and lstrcmp. Non-en-US LCIDs sort as en-US.
 - `dll/kernel32/libloaderapi.c`: `LoadLibraryEx` `dwFlags` resource-only
   bits (`AS_DATAFILE`, `AS_IMAGE_RESOURCE`, `AS_DATAFILE_EXCLUSIVE`) and
   `DONT_RESOLVE_DLL_REFERENCES` are handled; search-path modifiers and
@@ -195,7 +196,7 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
   success, and `SetFileTime` does not support creation time.
 - `NtQueryInformationFile` implements the four basic classes listed above;
   any other class returns `STATUS_INVALID_INFO_CLASS`.
-- `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
+- CompareString with non-en-US LCIDs uses en-US collation order.
 - Process/thread TODOs remain: abandoned-mutex handling, current-thread
   handle behavior, access rights recorded as `0`, and `lpStartupInfo` ignored
   by `CreateProcess`.
@@ -453,6 +454,7 @@ Suites pass after these: wibo32.test, wibo64.test,
 MSVC 6, MSVC 7.1, MSVC 64.
 
 Still open: macOS (needs a real run), the defensive
-IP-to-state abort (reserved), __FUnloadDelayLoadedDLL
-snap-load stubs, process/thread TODOs, lstrcmp locale
-ordering, and assorted API stubs listed above.
+IP-to-state abort (reserved), and assorted API stubs
+listed above. Delay unload/snap, process/thread TODOs
+and lstrcmp en-US collation are done; see session
+updates 7 and the commits after it.
