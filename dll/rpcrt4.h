@@ -32,7 +32,8 @@ RPC_STATUS WINAPI RpcBindingSetAuthInfoExW(RPC_BINDING_HANDLE binding, RPC_WSTR 
 RPC_STATUS WINAPI RpcBindingFree(GUEST_PTR *binding);
 RPC_STATUS WINAPI RpcStringFreeW(GUEST_PTR *string);
 RPC_STATUS WINAPI UuidCreate(GUID *uuid);
-#ifndef __x86_64__ // TODO
+// No RPC transport exists in wibo (no service processes, no endpoint
+// mapper). The stub returns RPC_S_SERVER_UNAVAILABLE so callers fail
+// cleanly instead of aborting on a missing import.
 CLIENT_CALL_RETURN CDECL_NO_CONV NdrClientCall2(PMIDL_STUB_DESC stubDescriptor, PFORMAT_STRING format, ...);
-#endif
 VOID WINAPI NdrServerCall2(PRPC_MESSAGE message);

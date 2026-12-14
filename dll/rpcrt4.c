@@ -311,6 +311,7 @@ RPC_STATUS WINAPI RpcStringFreeW(GUEST_PTR *string) {
 }
 
 CLIENT_CALL_RETURN CDECL_NO_CONV NdrClientCall2(PMIDL_STUB_DESC stubDescriptor, PFORMAT_STRING format, ...) {
+	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("STUB: NdrClientCall2 stubDescriptor=%p format=%p\n", stubDescriptor, format);
 	CLIENT_CALL_RETURN result = {0};
 	result.Simple = RPC_S_SERVER_UNAVAILABLE;
