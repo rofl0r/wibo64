@@ -22,6 +22,12 @@ LANGID WINAPI GetUserDefaultUILanguage(void);
 int WINAPI GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName);
 LCID WINAPI LocaleNameToLCID(LPCWSTR lpName, DWORD dwFlags);
 BOOL WINAPI GetCPInfo(UINT CodePage, LPCPINFO lpCPInfo);
+// en-US collation comparator shared by CompareString* and lstrcmp*.
+// Flags are the NORM_* / SORT_* bits from winnls.h (wine headers).
+// Returns 1, 2, 3 (CSTR_LESS_THAN/EQUAL/GREATER_THAN).
+int kernel32_compareStrings(const char *a, size_t aLen, const char *b, size_t bLen, DWORD dwCmpFlags);
+int kernel32_compareWideStrings(const uint16_t *a, size_t aLen, const uint16_t *b, size_t bLen, DWORD dwCmpFlags);
+
 int WINAPI CompareStringA(LCID Locale, DWORD dwCmpFlags, LPCSTR lpString1, int cchCount1, LPCSTR lpString2,
 						  int cchCount2);
 int WINAPI CompareStringW(LCID Locale, DWORD dwCmpFlags, LPCWCH lpString1, int cchCount1, LPCWCH lpString2,

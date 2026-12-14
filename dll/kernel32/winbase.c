@@ -8,6 +8,7 @@
 #include "heap.h"
 #include "internal.h"
 #include "modules.h"
+#include "winnls.h"
 #include "resources.h"
 #include "strutil.h"
 #include "types.h"
@@ -2196,82 +2197,45 @@ int WINAPI lstrlenW(LPCWSTR lpString) {
 	return (int)wstrlen(lpString);
 }
 
-// TODO: Use Windows locale ordering for lstrcmp/lstrcmpi.
+// lstrcmp/lstrcmpi use the en-US collation comparator in winnls.c,
+// matching CompareString with the user locale. NULL compares as ""
+// (Wine-verified: no error set). lstrcmpi folds the tertiary (case)
+// level away via NORM_IGNORECASE.
+#define kLstrcmpIgnoreCase ((DWORD)0x00000001)
+
+static int lstrcmpMap(int cmp) {
+	return cmp == 1 ? -1 : cmp == 3 ? 1 : 0;
+}
+
 int WINAPI lstrcmpA(LPCSTR lpString1, LPCSTR lpString2) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("lstrcmpA(%p, %p)\n", lpString1, lpString2);
-	if (!lpString1 || !lpString2) {
-		kernel32_setLastError(ERROR_INVALID_PARAMETER);
-		return 0;
-	}
-	int cmp = strcmp(lpString1, lpString2);
-	return (cmp < 0) ? -1 : (cmp > 0) ? 1 : 0;
+	const char *a = lpString1 ? lpString1 : "";
+	const char *b = lpString2 ? lpString2 : "";
+	return lstrcmpMap(kernel32_compareStrings(a, strlen(a), b, strlen(b), 0));
 }
 
 int WINAPI lstrcmpW(LPCWSTR lpString1, LPCWSTR lpString2) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("lstrcmpW(%p, %p)\n", lpString1, lpString2);
-	if (!lpString1 || !lpString2) {
-		kernel32_setLastError(ERROR_INVALID_PARAMETER);
-		return 0;
-	}
-	const uint16_t *a = lpString1;
-	const uint16_t *b = lpString2;
-	while (*a && *a == *b) {
-		++a;
-		++b;
-	}
-	if (*a == *b) {
-		return 0;
-	}
-	return (*a < *b) ? -1 : 1;
+	const uint16_t *a = lpString1 ? lpString1 : (const uint16_t *)L"";
+	const uint16_t *b = lpString2 ? lpString2 : (const uint16_t *)L"";
+	return lstrcmpMap(kernel32_compareWideStrings(a, wstrlen(a), b, wstrlen(b), 0));
 }
 
 int WINAPI lstrcmpiA(LPCSTR lpString1, LPCSTR lpString2) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("lstrcmpiA(%p, %p)\n", lpString1, lpString2);
-	if (!lpString1 || !lpString2) {
-		kernel32_setLastError(ERROR_INVALID_PARAMETER);
-		return 0;
-	}
-	LPCSTR a = lpString1;
-	LPCSTR b = lpString2;
-	while (*a && *b) {
-		int ca = tolower((unsigned char)*a);
-		int cb = tolower((unsigned char)*b);
-		if (ca != cb) {
-			return (ca < cb) ? -1 : 1;
-		}
-		++a;
-		++b;
-	}
-	if (*a == *b) {
-		return 0;
-	}
-	return (*a == '\0') ? -1 : 1;
+	const char *a = lpString1 ? lpString1 : "";
+	const char *b = lpString2 ? lpString2 : "";
+	return lstrcmpMap(kernel32_compareStrings(a, strlen(a), b, strlen(b), kLstrcmpIgnoreCase));
 }
 
 int WINAPI lstrcmpiW(LPCWSTR lpString1, LPCWSTR lpString2) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("lstrcmpiW(%p, %p)\n", lpString1, lpString2);
-	if (!lpString1 || !lpString2) {
-		kernel32_setLastError(ERROR_INVALID_PARAMETER);
-		return 0;
-	}
-	const uint16_t *a = lpString1;
-	const uint16_t *b = lpString2;
-	while (*a && *b) {
-		uint16_t ca = wcharToLower(*a);
-		uint16_t cb = wcharToLower(*b);
-		if (ca != cb) {
-			return (ca < cb) ? -1 : 1;
-		}
-		++a;
-		++b;
-	}
-	if (*a == *b) {
-		return 0;
-	}
-	return (*a == 0) ? -1 : 1;
+	const uint16_t *a = lpString1 ? lpString1 : (const uint16_t *)L"";
+	const uint16_t *b = lpString2 ? lpString2 : (const uint16_t *)L"";
+	return lstrcmpMap(kernel32_compareWideStrings(a, wstrlen(a), b, wstrlen(b), kLstrcmpIgnoreCase));
 }
 

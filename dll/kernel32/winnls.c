@@ -15,6 +15,9 @@
 #include <string.h>
 
 #define kNormIgnoreCase ((DWORD)0x00000001)
+#define kNormIgnoreNonSpace ((DWORD)0x00000002)
+#define kNormIgnoreSymbols ((DWORD)0x00000004)
+#define kSortStringSort ((DWORD)0x00001000)
 #define LCID_INSTALLED ((DWORD)0x00000001)
 #define LCID_SUPPORTED ((DWORD)0x00000002)
 #define LCID_ALTERNATE_SORTS ((DWORD)0x00000004)
@@ -28,31 +31,289 @@
 static const uint8_t kShiftJisLeadRanges[][2] = {{0x81, 0x9F}, {0xE0, 0xFC}};
 static const uint8_t kDbcsLeadRanges[][2] = {{0x81, 0xFE}};
 
-static int compareStrings(const char *a, size_t aLen, const char *b, size_t bLen, DWORD dwCmpFlags) {
-	for (size_t i = 0;; ++i) {
-		if (i == aLen) {
-			if (i == bLen) {
-				return 2; // CSTR_EQUAL
-			}
-			return 1; // CSTR_LESS_THAN
-		}
-		if (i == bLen) {
-			return 3; // CSTR_GREATER_THAN
-		}
-		unsigned char c = (unsigned char)a[i];
-		unsigned char d = (unsigned char)b[i];
-		if (dwCmpFlags & kNormIgnoreCase) {
-			if (c >= 'a' && c <= 'z') {
-				c = (unsigned char)(c - ('a' - 'A'));
-			}
-			if (d >= 'a' && d <= 'z') {
-				d = (unsigned char)(d - ('a' - 'A'));
-			}
-		}
-		if (c != d) {
-			return (c < d) ? 1 : 3;
+// en-US collation, three levels. Primary: base letter (accents and
+// case folded, digits in code order, punctuation/space weak with
+// weight 0 unless SORT_STRINGSORT). Secondary: accent (plain first).
+// Tertiary: case (lower first). Expansions: AE ligature and sharp s.
+// This is the user locale wibo reports everywhere (0x0409), computed
+// in-process so glibc and musl hosts agree. Other LCIDs keep this
+// order; see docs limitations.
+typedef struct {
+	uint32_t primary;   // 0 = ignorable at primary level
+	uint32_t secondary; // 0 = none/plain, 1 = accented mark
+	uint32_t tertiary;  // 0 = lower/unmarked, 1 = upper
+	uint32_t code;      // original code unit for final tie-breaks
+} CollationWeight;
+
+static bool collationBase(unsigned cp, uint32_t *primary, uint32_t *secondary, uint32_t *tertiary) {
+	*secondary = 0;
+	*tertiary = 0;
+	if (cp >= '0' && cp <= '9') {
+		*primary = 5 + (cp - '0');
+		return true;
+	}
+	if (cp >= 'A' && cp <= 'Z') {
+		*primary = 21 + (cp - 'A');
+		*tertiary = 1;
+		return true;
+	}
+	if (cp >= 'a' && cp <= 'z') {
+		*primary = 21 + (cp - 'a');
+		return true;
+	}
+	if (cp < 0x80) {
+		return false;
+	}
+	// Latin-1 letters sort as their base letter with a secondary mark.
+	// Uppercase range folds to lowercase with tertiary set.
+	bool upper = false;
+	if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7 && cp != 0xD0 && cp != 0xDE) {
+		upper = true;
+		cp += 0x20;
+	} else if (cp == 0xD0 || cp == 0xDE) {
+		upper = true;
+		cp += 0x20;
+	}
+	if (upper) {
+		*tertiary = 1;
+	}
+	if (cp == 0xF0) { // eth sorts as d
+		*primary = 21 + ('d' - 'a');
+		*secondary = 1;
+		return true;
+	}
+	if (cp == 0xFE) { // thorn sorts as t
+		*primary = 21 + ('t' - 'a');
+		*secondary = 1;
+		return true;
+	}
+	if (cp >= 0xE0 && cp <= 0xFF && cp != 0xF7) {
+		static const unsigned char baseOf[256] = {
+			[0xE0] = 'a', [0xE1] = 'a', [0xE2] = 'a', [0xE3] = 'a', [0xE4] = 'a', [0xE5] = 'a',
+			[0xE8] = 'e', [0xE9] = 'e', [0xEA] = 'e', [0xEB] = 'e',
+			[0xEC] = 'i', [0xED] = 'i', [0xEE] = 'i', [0xEF] = 'i',
+			[0xF1] = 'n',
+			[0xF2] = 'o', [0xF3] = 'o', [0xF4] = 'o', [0xF5] = 'o', [0xF6] = 'o',
+			[0xF8] = 'o',
+			[0xF9] = 'u', [0xFA] = 'u', [0xFB] = 'u', [0xFC] = 'u',
+			[0xFD] = 'y', [0xFF] = 'y',
+		};
+		unsigned base = baseOf[cp];
+		if (base) {
+			*primary = 21 + (base - 'a');
+			*secondary = 1;
+			return true;
 		}
 	}
+	return false;
+}
+
+static bool collationWeight(const uint16_t *s, size_t len, size_t *index, DWORD flags, CollationWeight *out) {
+	while (*index < len) {
+		unsigned cp = s[*index];
+		(*index)++;
+		out->code = cp;
+		out->primary = 0;
+		out->secondary = 0;
+		out->tertiary = 0;
+		// AE and sharp s expand via a pending slot in the caller.
+		if (cp == 0xC6 || cp == 0xE6) { // AE ligature
+			out->primary = 21;
+			out->tertiary = (cp == 0xC6) ? 1 : 0;
+			return true;
+		}
+		if (cp == 0xDF) { // sharp s expands to ss; first s here.
+			out->primary = 21 + ('s' - 'a');
+			return true;
+		}
+		uint32_t primary = 0, secondary = 0, tertiary = 0;
+		if (collationBase(cp, &primary, &secondary, &tertiary)) {
+			out->primary = primary;
+			out->secondary = secondary;
+			out->tertiary = tertiary;
+			return true;
+		}
+		// Non-letter weak ranks (Wine en-US probes): space/tab lowest,
+		// dot and underscore next, other punctuation just above, and
+		// hyphen above letters. Digits occupy 5..14 in collationBase,
+		// letters start at 11, so weak ranks sit below digits except
+		// hyphen. Which exact values matter only through ordering
+		// against letters, digits, and end-of-string (0).
+		bool isSpace = (cp == ' ' || cp == '\t');
+		bool isSymbol = cp < 0x80 && !((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') ||
+									  (cp >= 'a' && cp <= 'z'));
+		if ((flags & kNormIgnoreSymbols) != 0 && isSymbol && !isSpace) {
+			continue;
+		}
+		if ((flags & kNormIgnoreNonSpace) != 0 && isSpace) {
+			continue;
+		}
+		out->secondary = 0;
+		out->tertiary = 0;
+		if (isSpace) {
+			out->primary = 1;
+		} else if (cp == '.') {
+			out->primary = 2;
+		} else if (cp == '_') {
+			out->primary = 3;
+		} else if (cp == '-') {
+			out->primary = 100;
+		} else if (isSymbol) {
+			out->primary = 4;
+		} else {
+			out->primary = 4;
+		}
+		if ((flags & kSortStringSort) != 0) {
+			// Punctuation keeps code order at the primary level.
+			out->primary = isSpace ? 1 : 4;
+			out->secondary = cp;
+		}
+		return true;
+	}
+	return false;
+}
+
+static int collationCompareLevels(const uint16_t *a, size_t aLen, const uint16_t *b, size_t bLen, DWORD flags) {
+	// Materialize weights (with AE/sharp-s expansion) then compare
+	// level by level. Weak punctuation keeps primary 0 entries so
+	// length at primary level counts letters only (Wine: "a " after
+	// "a", "a-b" after "ab" because the shorter letter sequence is
+	// decided by the trailing letter, not by the weak mark).
+	size_t capA = aLen * 2 + 1, capB = bLen * 2 + 1;
+	CollationWeight *wa = xcalloc(capA, sizeof(*wa));
+	CollationWeight *wb = xcalloc(capB, sizeof(*wb));
+	size_t na = 0, nb = 0;
+	size_t ia = 0, ib = 0;
+	int pendingA = -1, pendingB = -1;
+	while (ia < aLen || pendingA >= 0) {
+		CollationWeight w = {0};
+		if (pendingA >= 0) {
+			w.primary = (uint32_t)pendingA;
+			pendingA = -1;
+		} else {
+			if (!collationWeight(a, aLen, &ia, flags, &w)) {
+				break;
+			}
+			if (w.code == 0xC6 || w.code == 0xE6) {
+				pendingA = 21 + ('e' - 'a');
+			} else if (w.code == 0xDF) {
+				pendingA = 21 + ('s' - 'a');
+			}
+		}
+		if (na < capA) {
+			wa[na++] = w;
+		}
+	}
+	while (ib < bLen || pendingB >= 0) {
+		CollationWeight w = {0};
+		if (pendingB >= 0) {
+			w.primary = (uint32_t)pendingB;
+			pendingB = -1;
+		} else {
+			if (!collationWeight(b, bLen, &ib, flags, &w)) {
+				break;
+			}
+			if (w.code == 0xC6 || w.code == 0xE6) {
+				pendingB = 21 + ('e' - 'a');
+			} else if (w.code == 0xDF) {
+				pendingB = 21 + ('s' - 'a');
+			}
+		}
+		if (nb < capB) {
+			wb[nb++] = w;
+		}
+	}
+	int result = 2;
+	for (int level = 0; level < 3 && result == 2; level++) {
+		if (level == 1 && (flags & kNormIgnoreNonSpace) != 0) {
+			continue;
+		}
+		if (level == 2 && (flags & kNormIgnoreCase) != 0) {
+			continue;
+		}
+		size_t n = na < nb ? na : nb;
+		size_t pa = 0, pb = 0;
+		while (pa < na || pb < nb) {
+			bool ha = pa < na;
+			bool hb = pb < nb;
+			if (!ha && !hb) {
+				break;
+			}
+			if (!ha) {
+				result = 1;
+				break;
+			}
+			if (!hb) {
+				result = 3;
+				break;
+			}
+			uint32_t va = level == 0 ? wa[pa].primary : level == 1 ? wa[pa].secondary : wa[pa].tertiary;
+			uint32_t vb = level == 0 ? wb[pb].primary : level == 1 ? wb[pb].secondary : wb[pb].tertiary;
+			if (level == 0 && (flags & kSortStringSort) != 0 && wa[pa].primary == vb && va == vb) {
+				// Equal primaries under stringsort fall through to the
+				// code tie-break in pa/pb advancement below via
+				// secondary=code encoding on weak entries.
+			}
+			if (va != vb) {
+				result = va < vb ? 1 : 3;
+				break;
+			}
+			pa++;
+			pb++;
+		}
+	}
+	if (result == 2) {
+		// Final tie-breaks: stringsort compares raw codes; otherwise
+		// longer significant length loses (Wine: "a " after "a",
+		// "ab" before "a-b" decided earlier, equal here means same
+		// letters with different weak marks: more weak marks sorts
+		// after fewer only when a trailing weak mark exists. Use
+		// total weight count, then raw codes.
+		if ((flags & kSortStringSort) != 0) {
+			size_t n = na < nb ? na : nb;
+			for (size_t i = 0; i < n; i++) {
+				if (wa[i].code != wb[i].code) {
+					result = wa[i].code < wb[i].code ? 1 : 3;
+					break;
+				}
+				if (wa[i].primary != wb[i].primary) {
+					result = wa[i].primary < wb[i].primary ? 1 : 3;
+					break;
+				}
+			}
+			if (result == 2 && na != nb) {
+				result = na < nb ? 1 : 3;
+			}
+		} else if (na != nb) {
+			// "a-b" (3 entries) vs "ab" (2): Wine puts "ab" first, so
+			// the string with extra weak marks sorts after. Shorter
+			// total wins. "a " vs "a": same rule.
+			result = na < nb ? 1 : 3;
+		}
+	}
+	free(wa);
+	free(wb);
+	return result;
+}
+
+int kernel32_compareWideStrings(const uint16_t *a, size_t aLen, const uint16_t *b, size_t bLen, DWORD dwCmpFlags) {
+	return collationCompareLevels(a, aLen, b, bLen, dwCmpFlags);
+}
+
+int kernel32_compareStrings(const char *a, size_t aLen, const char *b, size_t bLen, DWORD dwCmpFlags) {
+	// Widen Latin-1 bytes to code units, then reuse the wide comparator.
+	uint16_t *wa = xcalloc(aLen ? aLen : 1, sizeof(*wa));
+	uint16_t *wb = xcalloc(bLen ? bLen : 1, sizeof(*wb));
+	for (size_t i = 0; i < aLen; i++) {
+		wa[i] = (unsigned char)a[i];
+	}
+	for (size_t i = 0; i < bLen; i++) {
+		wb[i] = (unsigned char)b[i];
+	}
+	int result = collationCompareLevels(wa, aLen, wb, bLen, dwCmpFlags);
+	free(wa);
+	free(wb);
+	return result;
 }
 
 static const char *localeInfoString(int LCType) {
@@ -216,7 +477,7 @@ int WINAPI CompareStringA(LCID Locale, DWORD dwCmpFlags, LPCSTR lpString1, int c
 		cchCount2 = (int)strlen(lpString2);
 	}
 
-	return compareStrings(lpString1, (size_t)cchCount1, lpString2, (size_t)cchCount2, dwCmpFlags);
+	return kernel32_compareStrings(lpString1, (size_t)cchCount1, lpString2, (size_t)cchCount2, dwCmpFlags);
 }
 
 int WINAPI CompareStringW(LCID Locale, DWORD dwCmpFlags, LPCWCH lpString1, int cchCount1, LPCWCH lpString2,
@@ -232,12 +493,7 @@ int WINAPI CompareStringW(LCID Locale, DWORD dwCmpFlags, LPCWCH lpString1, int c
 
 	size_t len1 = cchCount1 >= 0 ? (size_t)cchCount1 : wstrlen(lpString1);
 	size_t len2 = cchCount2 >= 0 ? (size_t)cchCount2 : wstrlen(lpString2);
-	char *str1 = wideStringToString(lpString1, (int)len1);
-	char *str2 = wideStringToString(lpString2, (int)len2);
-	int result = compareStrings(str1, len1, str2, len2, dwCmpFlags);
-	free(str1);
-	free(str2);
-	return result;
+	return kernel32_compareWideStrings(lpString1, len1, lpString2, len2, dwCmpFlags);
 }
 
 BOOL WINAPI IsValidCodePage(UINT CodePage) {
