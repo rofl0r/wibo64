@@ -248,8 +248,9 @@ It serves the bundled DLLs, and any children it spawns, from memory.
 - Host faults (SIGSEGV, SIGBUS, SIGILL, SIGFPE) are reported only on
   the main thread, which has an alternate signal stack. Other threads
   report on their own stack.
-- Delay-load imports (`__delayLoadHelper2`) are not implemented.
-  Guests that delay-load a DLL fail when the helper is called.
+- Delay-load imports bind on first call. The unload and snap-load
+  helpers (`__FUnloadDelayLoadedDLL`, `__HrLoadAllImportsForDll`)
+  are stubs that report no unload / not found.
 - Process exit codes are 8 bits wide on Linux. `GetExitCodeProcess`
   returns the low byte, so a process that dies from an access
   violation reports 5. Windows and Wine report `0xC0000005`.

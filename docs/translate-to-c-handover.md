@@ -118,7 +118,9 @@ CI jobs `macos-*` in `.github/workflows/ci.yml` are the only real check for thes
 
 ## Known TODOs in the source (not yet addressed)
 
-- `src/loader.c:916`: delay loading is not implemented (`__delayLoadHelper2`).
+- `src/loader.c`: delay-load imports bind on first call through
+  `__delayLoadHelper`/`__delayLoadHelper2` in `dll/msvcrt.c`.
+  `__FUnloadDelayLoadedDLL`/`__HrLoadAllImportsForDll` are stubs.
 - `dll/kernel32/fileapi.c`: share-mode verification (line ~1241) and access checks
   (lines ~1721, 1749, 1771, 1836, 2012).
 - `dll/kernel32/winbase.c:1551`: `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
@@ -180,7 +182,8 @@ TODOs. Keep it current when a limitation is fixed or a new one is found.
 
 ### Loader, files, processes, and system APIs
 
-- Delay-load imports are not implemented (`__delayLoadHelper2`).
+- Delay-load imports bind on first call. Unload/snap-load helpers
+  (`__FUnloadDelayLoadedDLL*`, `__HrLoadAllImportsForDll`) are stubs.
 - `LoadLibraryEx` handles the resource-only bits and
   `DONT_RESOLVE_DLL_REFERENCES`; other `dwFlags` bits are accepted
   and ignored.
@@ -417,6 +420,36 @@ Done on `translate-to-c` (`e1f0b4a`):
   imports, members sorted by symbol name with hints in sorted
   order. MSVC64 LINK hello test passes with def2lib output.
 
-Still open: delay-load imports, the defensive IP-to-state abort
-(reserved), macOS (needs a real run), and the def2lib member-2
-reloc-pointer alias nit (linkers accept the zero we write).
+## Session update 7 (delay-load, share modes, NtQueryInformationFile)
+
+Done on `translate-to-c` (`d224524`..`e9d7585`):
+
+- `def2lib` matches LIB: `.idata$6` PointerToRelocations
+  duplicates the `.idata$2` relocation pointer, `.idata$6`
+  even-padded on X86 too; dead `descIdx`/`id2Idx` removed.
+  Repo-root `msvcrt.lib`/`msvcr71.lib` regenerated with
+  dll2def+def2lib (untracked).
+- Delay-load imports bind on first call (`02e6511`,
+  `e9d7585`): loader leaves delay IAT slots as INT values;
+  `__delayLoadHelper` (VC6) and `__delayLoadHelper2` (VC7,
+  2-arg on PE32, 3-arg native on PE32+) load and resolve
+  by name/ordinal, raising 0xC06D007E/0xC06D007F on
+  failure. Fixture `test/msvc/test_delayload.c` passes
+  under MSVC 6 and 7.1 suites. Unload/snap-load helpers
+  remain stubs.
+- File share modes enforced (`4b7eeb1`): second opens
+  check read/write sharing both ways; delete needs
+  FILE_SHARE_DELETE. Conflicts return
+  ERROR_SHARING_VIOLATION. Fixture `test/test_file_share.c`.
+- `NtQueryInformationFile` gains Internal, Ea, Access,
+  Mode, EndOfFile, All and Stat (34) classes (`22feebe`),
+  Wine-probed. Unsupported classes still return
+  STATUS_INVALID_INFO_CLASS.
+
+Suites pass after these: wibo32.test, wibo64.test,
+MSVC 6, MSVC 7.1, MSVC 64.
+
+Still open: macOS (needs a real run), the defensive
+IP-to-state abort (reserved), __FUnloadDelayLoadedDLL
+snap-load stubs, process/thread TODOs, lstrcmp locale
+ordering, and assorted API stubs listed above.

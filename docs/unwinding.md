@@ -471,9 +471,10 @@ the fixtures; wibo does. See `test/test_veh.c` and
 
 ## Not yet implemented
 
-- Delay-load imports (`__delayLoadHelper2`, `src/loader.c`) are not
-  implemented. A guest that delay-loads a DLL has no helper to bind
-  its IAT on first call.
+- Delay-load imports bind on first call through `__delayLoadHelper`
+  (VC6) and `__delayLoadHelper2` (VC7) in `dll/msvcrt.c`. The loader
+  leaves delay IAT slots holding their INT values. Unload and
+  snap-load helpers are stubs.
 - None in unwind dispatch itself. Remaining EH limits are in the
   per-width lists above (frame-pointer walk, register restore,
   capture context).
