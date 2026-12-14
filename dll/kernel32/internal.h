@@ -123,6 +123,7 @@ struct ProcessObject {
 	DWORD exitCode;
 	bool forcedExitCode;
 	bool waitable;
+	unsigned int suspendCount; // CREATE_SUSPENDED child main thread
 };
 
 static inline void ProcessObject_free(ProcessObject *self) {

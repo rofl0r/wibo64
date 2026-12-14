@@ -270,7 +270,7 @@ ProcessManagerImpl *wibo_detail_createProcessManagerImpl(void) {
 	return &self->base;
 }
 
-int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProcessInfo *info) {
+int wibo_detail_spawnProcessOpts(char *const argv[], const SpawnOpts *opts, SpawnProcessInfo *info) {
 	const char *path = executablePath();
 	posix_spawnattr_t attr;
 	int rc = posix_spawnattr_init(&attr);
@@ -283,10 +283,32 @@ int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProces
 	if (rc == 0) {
 		rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
 	}
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	if (rc == 0 && opts) {
+		if (opts->stdInFd >= 0) {
+			posix_spawn_file_actions_adddup2(&fa, opts->stdInFd, STDIN_FILENO);
+		}
+		if (opts->stdOutFd >= 0) {
+			posix_spawn_file_actions_adddup2(&fa, opts->stdOutFd, STDOUT_FILENO);
+		}
+		if (opts->stdErrFd >= 0) {
+			posix_spawn_file_actions_adddup2(&fa, opts->stdErrFd, STDERR_FILENO);
+		}
+		if (opts->workingDirectory) {
+			// Darwin posix_spawn chdir action (addchdir_np) is used when
+			// available; otherwise the child inherits the parent cwd.
+			posix_spawn_file_actions_addchdir_np(&fa, opts->workingDirectory);
+		}
+	}
 	pid_t pid = -1;
 	if (rc == 0) {
-		rc = posix_spawn(&pid, path, NULL, &attr, argv, envp);
+		rc = posix_spawn(&pid, path, &fa, &attr, argv, opts && opts->envp ? opts->envp : environ_fallback());
 	}
+	if (rc == 0 && opts && opts->suspended) {
+		kill(pid, SIGSTOP);
+	}
+	posix_spawn_file_actions_destroy(&fa);
 	posix_spawnattr_destroy(&attr);
 	if (rc != 0) {
 		return rc;
@@ -295,3 +317,15 @@ int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProces
 	info->pidfd = -1;
 	return 0;
 }
+
+static char *const *environ_fallback(void) {
+	extern char **environ;
+	return environ;
+}
+
+int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProcessInfo *info) {
+	SpawnOpts opts = {0};
+	opts.envp = envp;
+	return wibo_detail_spawnProcessOpts(argv, &opts, info);
+}
+

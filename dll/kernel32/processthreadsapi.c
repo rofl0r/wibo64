@@ -472,17 +472,44 @@ static ThreadObject *threadObjectForHandle(HANDLE hThread) {
 		ObjectBase_ref(&g_currentThreadObject->base.base);
 		return g_currentThreadObject;
 	}
-	return (ThreadObject *)Handles_getAs(wibo_handles(), hThread, ObjectType_Thread, NULL);
+	ThreadObject *thr = (ThreadObject *)Handles_getAs(wibo_handles(), hThread, ObjectType_Thread, NULL);
+	if (thr) {
+		return thr;
+	}
+	// CreateProcess hThread is a ProcessObject stand-in for the child
+	// main thread. Resume/Suspend on it drives the child pid directly.
+	ProcessObject *proc = (ProcessObject *)Handles_getAs(wibo_handles(), hThread, ObjectType_Process, NULL);
+	if (!proc) {
+		return NULL;
+	}
+	// Caller checks type via the returned pointer's base type; wrap by
+	// returning the process object cast (threadObjectForHandle callers
+	// in Suspend/Resume handle both types below).
+	return (ThreadObject *)proc;
 }
 
 DWORD WINAPI SuspendThread(HANDLE hThread) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("SuspendThread(%p)\n", hThread);
-	ThreadObject *obj = threadObjectForHandle(hThread);
-	if (!obj) {
+	ObjectBase *baseObj = (ObjectBase *)threadObjectForHandle(hThread);
+	if (!baseObj) {
 		kernel32_setLastError(ERROR_INVALID_HANDLE);
 		return (DWORD)-1;
 	}
+	if (baseObj->type == ObjectType_Process) {
+		ProcessObject *proc = (ProcessObject *)baseObj;
+		DWORD previous = proc->suspendCount;
+		proc->suspendCount++;
+		if (kill(proc->pid, SIGSTOP) != 0) {
+			proc->suspendCount = previous;
+			ObjectBase_unref(baseObj);
+			kernel32_setLastError(ERROR_ACCESS_DENIED);
+			return (DWORD)-1;
+		}
+		ObjectBase_unref(baseObj);
+		return previous;
+	}
+	ThreadObject *obj = (ThreadObject *)baseObj;
 	pthread_mutex_lock(&obj->base.m);
 	DWORD previous = obj->suspendCount++;
 	pthread_mutex_unlock(&obj->base.m);
@@ -493,11 +520,25 @@ DWORD WINAPI SuspendThread(HANDLE hThread) {
 DWORD WINAPI ResumeThread(HANDLE hThread) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("ResumeThread(%p)\n", hThread);
-	ThreadObject *obj = threadObjectForHandle(hThread);
-	if (!obj) {
+	ObjectBase *baseObj = (ObjectBase *)threadObjectForHandle(hThread);
+	if (!baseObj) {
 		kernel32_setLastError(ERROR_INVALID_HANDLE);
 		return (DWORD)-1;
 	}
+	if (baseObj->type == ObjectType_Process) {
+		ProcessObject *proc = (ProcessObject *)baseObj;
+		DWORD previous = proc->suspendCount;
+		if (proc->suspendCount > 0) {
+			proc->suspendCount--;
+			if (kill(proc->pid, SIGCONT) != 0 && proc->suspendCount == 0) {
+				// Child may already have exited if never suspended;
+				// fall through: previous count is the contract.
+			}
+		}
+		ObjectBase_unref(baseObj);
+		return previous;
+	}
+	ThreadObject *obj = (ThreadObject *)baseObj;
 	DWORD previous = 0;
 	bool notify = false;
 	pthread_mutex_lock(&obj->base.m);
@@ -652,8 +693,16 @@ BOOL WINAPI GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode) {
 	}
 	ThreadObject *obj = (ThreadObject *)Handles_getAs(wibo_handles(), hThread, ObjectType_Thread, NULL);
 	if (!obj) {
-		kernel32_setLastError(ERROR_INVALID_HANDLE);
-		return FALSE;
+		ProcessObject *proc = (ProcessObject *)Handles_getAs(wibo_handles(), hThread, ObjectType_Process, NULL);
+		if (!proc) {
+			kernel32_setLastError(ERROR_INVALID_HANDLE);
+			return FALSE;
+		}
+		pthread_mutex_lock(&proc->base.m);
+		*lpExitCode = proc->exitCode;
+		pthread_mutex_unlock(&proc->base.m);
+		ObjectBase_unref(&proc->base.base);
+		return TRUE;
 	}
 	pthread_mutex_lock(&obj->base.m);
 	*lpExitCode = obj->exitCode;
@@ -730,6 +779,102 @@ BOOL WINAPI GetThreadTimes(HANDLE hThread, FILETIME *lpCreationTime, FILETIME *l
 	return FALSE;
 }
 
+// CREATE_* flags accepted for parity with Windows. Only SUSPENDED has a
+// host effect today; the rest are accepted and ignored like Wine does
+// for unknown combinations (Wine accepted 0x80000000 in probes).
+#define CREATE_UNICODE_ENVIRONMENT 0x00000400
+#define CREATE_NEW_CONSOLE 0x00000010
+#define CREATE_NO_WINDOW 0x08000000
+#define DETACHED_PROCESS 0x00000008
+#define CREATE_NEW_PROCESS_GROUP 0x00000200
+
+// Host fd for a guest std handle, or -1 when the handle is not a file.
+static int hostFdForStdHandle(HANDLE handle) {
+	if (!handle || handle == INVALID_HANDLE_VALUE) {
+		return -1;
+	}
+	ObjectBase *base = Handles_getWithFlag(wibo_handles(), handle, Of_FsObject, NULL);
+	if (!base) {
+		return -1;
+	}
+	int fd = ((FsObject *)base)->fd;
+	ObjectBase_unref(base);
+	return fd;
+}
+
+// Builds a host envp from a guest ANSI or wide environment block.
+// ANSI block: NUL-separated KEY=VALUE, double-NUL terminated, verbatim.
+// Wide block: same in UTF-16. Returns malloc'd array + strings (caller
+// frees strings array entries then array), or NULL on empty input.
+typedef struct {
+	char **envp;
+	size_t count;
+} GuestEnvBlock;
+
+static GuestEnvBlock guestEnvBlockFromAnsi(LPCSTR block) {
+	GuestEnvBlock out = {0};
+	if (!block) {
+		return out;
+	}
+	// Count entries: double NUL terminates. Empty block = just "\0\0".
+	const char *p = block;
+	while (*p) {
+		out.count++;
+		p += strlen(p) + 1;
+	}
+	if (out.count == 0) {
+		return out;
+	}
+	out.envp = xcalloc(out.count + 1, sizeof(char *));
+	p = block;
+	for (size_t i = 0; i < out.count; i++) {
+		out.envp[i] = xstrdup(p);
+		p += strlen(p) + 1;
+	}
+	out.envp[out.count] = NULL;
+	return out;
+}
+
+static GuestEnvBlock guestEnvBlockFromWide(LPCWSTR block) {
+	GuestEnvBlock out = {0};
+	if (!block) {
+		return out;
+	}
+	const uint16_t *p = block;
+	while (*p) {
+		out.count++;
+		while (*p) {
+			p++;
+		}
+		p++;
+	}
+	if (out.count == 0) {
+		return out;
+	}
+	out.envp = xcalloc(out.count + 1, sizeof(char *));
+	p = block;
+	for (size_t i = 0; i < out.count; i++) {
+		out.envp[i] = wideStringToString((const uint16_t *)p, -1);
+		while (*p) {
+			p++;
+		}
+		p++;
+	}
+	out.envp[out.count] = NULL;
+	return out;
+}
+
+static void guestEnvBlockFree(GuestEnvBlock *block) {
+	if (block->envp) {
+		for (size_t i = 0; i < block->count; i++) {
+			free(block->envp[i]);
+		}
+		free(block->envp);
+	}
+	block->envp = NULL;
+	block->count = 0;
+}
+
 BOOL WINAPI CreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes,
 						   LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags,
 						   LPVOID lpEnvironment, LPCSTR lpCurrentDirectory, LPSTARTUPINFOA lpStartupInfo,
@@ -763,8 +908,50 @@ BOOL WINAPI CreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSECU
 		return FALSE;
 	}
 
+	// Current directory must exist (ERROR_DIRECTORY, Wine-verified).
+	char *hostWorkDir = NULL;
+	if (lpCurrentDirectory && lpCurrentDirectory[0]) {
+		hostWorkDir = files_pathFromWindows(lpCurrentDirectory);
+		struct stat st;
+		if (!hostWorkDir || stat(hostWorkDir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+			free(hostWorkDir);
+			free(resolved);
+			free(ownedApplication);
+			kernel32_setLastError(ERROR_DIRECTORY);
+			return FALSE;
+		}
+	}
+
+	GuestEnvBlock envBlock = {0};
+	bool envParsed = false;
+	if (lpEnvironment) {
+		if ((dwCreationFlags & CREATE_UNICODE_ENVIRONMENT) != 0) {
+			// Wide block arrives via CreateProcessW conversion below;
+			// the A entry point with the flag treats it as wide too.
+			envBlock = guestEnvBlockFromWide((LPCWSTR)lpEnvironment);
+		} else {
+			envBlock = guestEnvBlockFromAnsi((LPCSTR)lpEnvironment);
+		}
+		envParsed = true;
+	}
+
+	SpawnOpts spawnOpts = {0};
+	spawnOpts.workingDirectory = hostWorkDir;
+	spawnOpts.envp = envParsed ? envBlock.envp : NULL;
+	spawnOpts.suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
+	spawnOpts.stdInFd = -1;
+	spawnOpts.stdOutFd = -1;
+	spawnOpts.stdErrFd = -1;
+	if (lpStartupInfo && (lpStartupInfo->dwFlags & STARTF_USESTDHANDLES) != 0) {
+		spawnOpts.stdInFd = hostFdForStdHandle(lpStartupInfo->hStdInput);
+		spawnOpts.stdOutFd = hostFdForStdHandle(lpStartupInfo->hStdOutput);
+		spawnOpts.stdErrFd = hostFdForStdHandle(lpStartupInfo->hStdError);
+	}
+
 	ProcessObject *obj = NULL;
-	int spawnResult = wibo_spawnWithCommandLine(resolved, commandLine, &obj);
+	int spawnResult = wibo_spawnWithCommandLineOpts(resolved, commandLine, &spawnOpts, &obj);
+	guestEnvBlockFree(&envBlock);
+	free(hostWorkDir);
 	free(resolved);
 	free(ownedApplication);
 	if (spawnResult != 0) {
@@ -772,6 +959,9 @@ BOOL WINAPI CreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSECU
 		return FALSE;
 	}
 
+	if ((dwCreationFlags & CREATE_SUSPENDED) != 0) {
+		obj->suspendCount = 1;
+	}
 	if (lpProcessInformation) {
 		lpProcessInformation->dwProcessId = (DWORD)obj->pid;
 		lpProcessInformation->dwThreadId = (DWORD)obj->pid; // Use the process ID as the thread ID
@@ -784,13 +974,12 @@ BOOL WINAPI CreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSECU
 	} else {
 		ObjectBase_unref(&obj->base.base);
 	}
+	// Security attributes and handle inheritance have no host effect:
+	// children are separate wibo processes with fresh handle tables.
+	// Std handles above already cover the inheritable-by-default case.
 	(void)lpProcessAttributes;
 	(void)lpThreadAttributes;
 	(void)bInheritHandles;
-	(void)dwCreationFlags;
-	(void)lpEnvironment;
-	(void)lpCurrentDirectory;
-	(void)lpStartupInfo;
 	return TRUE;
 }
 
@@ -806,8 +995,21 @@ BOOL WINAPI CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSE
 			  commandUtf8 ? commandUtf8 : "<null>", lpProcessAttributes, lpThreadAttributes, bInheritHandles,
 			  dwCreationFlags, lpEnvironment, directoryUtf8 ? directoryUtf8 : "<none>", lpStartupInfo,
 			  lpProcessInformation);
+	// Wide startup info: convert the fields wibo honours (std handles,
+	// flags) into an ANSI STARTUPINFOA for the shared body. The wide
+	// environment block is forwarded with CREATE_UNICODE_ENVIRONMENT.
+	STARTUPINFOA siA;
+	memset(&siA, 0, sizeof(siA));
+	if (lpStartupInfo) {
+		siA.cb = sizeof(siA);
+		siA.dwFlags = lpStartupInfo->dwFlags;
+		siA.wShowWindow = lpStartupInfo->wShowWindow;
+		siA.hStdInput = lpStartupInfo->hStdInput;
+		siA.hStdOutput = lpStartupInfo->hStdOutput;
+		siA.hStdError = lpStartupInfo->hStdError;
+	}
 	BOOL result = CreateProcessA(applicationUtf8, commandUtf8, lpProcessAttributes, lpThreadAttributes, bInheritHandles,
-								 dwCreationFlags, lpEnvironment, directoryUtf8, NULL /* TODO: lpStartupInfo */,
+								 dwCreationFlags, lpEnvironment, directoryUtf8, lpStartupInfo ? &siA : NULL,
 								 lpProcessInformation);
 	free(applicationUtf8);
 	free(commandUtf8);

@@ -285,7 +285,50 @@ char *wibo_resolveExecutable(const char *command, bool searchPath) {
 	return result;
 }
 
-static int spawnInternal(const StringVec *args, ProcessObject **pinOut) {
+static char **buildChildEnvp(const SpawnOpts *opts, size_t *countOut) {
+	if (opts && opts->envp) {
+		size_t count = 0;
+		for (char *const *e = opts->envp; *e; ++e) {
+			++count;
+		}
+		char **envp = xmalloc((count + 2) * sizeof(*envp));
+		size_t len = 0;
+		for (size_t i = 0; i < count; ++i) {
+			envp[len++] = opts->envp[i];
+		}
+		char indentVar[64];
+		snprintf(indentVar, sizeof(indentVar), "WIBO_DEBUG_INDENT=%u", wibo_debugIndent + 1);
+		envp[len++] = xstrdup(indentVar);
+		envp[len] = NULL;
+		if (countOut) {
+			*countOut = len;
+		}
+		return envp;
+	}
+	size_t environCount = 0;
+	for (char **e = environ; *e; ++e) {
+		++environCount;
+	}
+	char **envp = xmalloc((environCount + 2) * sizeof(*envp));
+	size_t len = 0;
+	for (char **e = environ; *e; ++e) {
+		if (strncmp(*e, "WIBO_DEBUG_INDENT=", 18) != 0) {
+			envp[len++] = *e;
+		}
+	}
+	char indentVar[64];
+	snprintf(indentVar, sizeof(indentVar), "WIBO_DEBUG_INDENT=%u", wibo_debugIndent + 1);
+	envp[len++] = xstrdup(indentVar);
+	envp[len] = NULL;
+	if (countOut) {
+		*countOut = len;
+	}
+	return envp;
+}
+
+static int spawnInternal(const StringVec *args, ProcessObject **pinOut);
+
+static int spawnInternalOpts(const StringVec *args, const SpawnOpts *opts, ProcessObject **pinOut) {
 	// A bundled parent marks its children so they skip the bundle's main executable and parse a normal command line.
 	bool bundled = wibo_bundleActive();
 	size_t prefix = bundled ? 1 : 0;
@@ -313,24 +356,13 @@ static int spawnInternal(const StringVec *args, ProcessObject **pinOut) {
 		Buf_free(&cmdline);
 	}
 
-	size_t environCount = 0;
-	for (char **e = environ; *e; ++e) {
-		++environCount;
-	}
-	char **envp = xmalloc((environCount + 2) * sizeof(*envp));
 	size_t envLen = 0;
-	for (char **e = environ; *e; ++e) {
-		if (strncmp(*e, "WIBO_DEBUG_INDENT=", 18) != 0) {
-			envp[envLen++] = *e;
-		}
-	}
-	char indentVar[64];
-	snprintf(indentVar, sizeof(indentVar), "WIBO_DEBUG_INDENT=%u", wibo_debugIndent + 1);
-	envp[envLen++] = xstrdup(indentVar);
-	envp[envLen] = NULL;
+	char **envp = buildChildEnvp(opts, &envLen);
+	SpawnOpts effective = opts ? *opts : (SpawnOpts){0};
+	effective.envp = envp;
 
 	SpawnProcessInfo info = {.pid = -1, .pidfd = -1};
-	int rc = wibo_detail_spawnProcess(argv, envp, &info);
+	int rc = wibo_detail_spawnProcessOpts(argv, &effective, &info);
 	free(envp[envLen - 1]);
 	free(envp);
 	free(argv);
@@ -387,6 +419,30 @@ int wibo_spawnWithArgv(const char *applicationName, const StringVec *argv, Proce
 	}
 
 	int rc = spawnInternal(&args, pinOut);
+	StringVec_free(&args);
+	return rc;
+}
+
+static int spawnInternal(const StringVec *args, ProcessObject **pinOut) {
+	return spawnInternalOpts(args, NULL, pinOut);
+}
+
+int wibo_spawnWithCommandLineOpts(const char *applicationName, const char *commandLine, const SpawnOpts *opts,
+								  ProcessObject **pinOut) {
+	bool hasApp = applicationName && *applicationName;
+	bool hasCmdLine = commandLine && *commandLine;
+	if (!hasApp && !hasCmdLine) {
+		return ENOENT;
+	}
+	StringVec args = {0};
+	if (hasCmdLine) {
+		vec_push(&args, xstrdup("--cmdline"));
+		vec_push(&args, xstrdup(commandLine));
+	}
+	if (hasApp) {
+		vec_push(&args, xstrdup(applicationName));
+	}
+	int rc = spawnInternalOpts(&args, opts, pinOut);
 	StringVec_free(&args);
 	return rc;
 }

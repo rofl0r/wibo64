@@ -350,9 +350,19 @@ ProcessManagerImpl *wibo_detail_createProcessManagerImpl(void) {
 	return &self->base;
 }
 
-int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProcessInfo *info) {
+int wibo_detail_spawnProcessOpts(char *const argv[], const SpawnOpts *opts, SpawnProcessInfo *info) {
 	// SIGCHLD as the exit signal makes the child an ordinary child like fork() produces. Without it,
 	// waitid(P_PID) returned ECHILD for the child on the 4.14 kernel (no pidfd), losing its exit status.
+	SpawnOpts localOpts = {0};
+	localOpts.stdInFd = -1;
+	localOpts.stdOutFd = -1;
+	localOpts.stdErrFd = -1;
+	if (opts) {
+		localOpts = *opts;
+	}
+	// Clone shares the caller's address space until exec; the child setup
+	// below (chdir/dup2/raise) runs in that shared space, so touch only
+	// async-signal-safe operations and opts copied by value on the stack.
 	pid_t pid = (pid_t)syscall(SYS_clone, CLONE_PIDFD | SIGCHLD, NULL, &info->pidfd);
 	if (pid < 0) {
 		info->pidfd = -1;
@@ -364,10 +374,31 @@ int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProces
 		if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
 			perror("prctl(PR_SET_PDEATHSIG)");
 		}
-		execve("/proc/self/exe", argv, envp);
+		if (localOpts.workingDirectory && chdir(localOpts.workingDirectory) != 0) {
+			_Exit(127);
+		}
+		if (localOpts.stdInFd >= 0) {
+			dup2(localOpts.stdInFd, STDIN_FILENO);
+		}
+		if (localOpts.stdOutFd >= 0) {
+			dup2(localOpts.stdOutFd, STDOUT_FILENO);
+		}
+		if (localOpts.stdErrFd >= 0) {
+			dup2(localOpts.stdErrFd, STDERR_FILENO);
+		}
+		if (localOpts.suspended) {
+			raise(SIGSTOP);
+		}
+		execve("/proc/self/exe", argv, localOpts.envp);
 		perror("execve");
 		_Exit(127);
 	}
 	info->pid = pid;
 	return 0;
+}
+
+int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProcessInfo *info) {
+	SpawnOpts opts = {0};
+	opts.envp = envp;
+	return wibo_detail_spawnProcessOpts(argv, &opts, info);
 }

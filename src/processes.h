@@ -27,6 +27,16 @@ typedef struct {
 
 // Returns an owned implementation; release it through its destroy callback.
 ProcessManagerImpl *wibo_detail_createProcessManagerImpl(void);
+typedef struct {
+	const char *workingDirectory; // host path or NULL for inherit
+	char *const *envp;            // NULL for inherit host environ (+ debug indent)
+	bool suspended;               // CREATE_SUSPENDED: child stops before exec
+	int stdInFd;                  // -1 inherit, else dup2 target in child
+	int stdOutFd;
+	int stdErrFd;
+} SpawnOpts;
+
+int wibo_detail_spawnProcessOpts(char *const argv[], const SpawnOpts *opts, SpawnProcessInfo *info);
 int wibo_detail_spawnProcess(char *const argv[], char *const envp[], SpawnProcessInfo *info);
 
 typedef struct {
@@ -46,6 +56,8 @@ char *wibo_resolveExecutable(const char *command, bool searchPath);
 // On success, *pinOut receives one owned reference to the new process object.
 int wibo_spawnWithCommandLine(const char *applicationName, const char *commandLine, ProcessObject **pinOut);
 int wibo_spawnWithArgv(const char *applicationName, const StringVec *argv, ProcessObject **pinOut);
+int wibo_spawnWithCommandLineOpts(const char *applicationName, const char *commandLine, const SpawnOpts *opts,
+									ProcessObject **pinOut);
 // Each string and the vector storage are malloc'd; release with StringVec_free.
 StringVec wibo_splitCommandLine(const char *commandLine);
 
