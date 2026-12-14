@@ -130,6 +130,69 @@ static void test_file_name_information(HANDLE file) {
     TEST_CHECK_STR_EQ(expected, narrow);
 }
 
+static void test_more_classes(HANDLE file, size_t bytesWritten) {
+    IO_STATUS_BLOCK iosb;
+    unsigned char buffer[1024];
+    NTSTATUS status;
+
+    // Internal: inode-shaped index, nonzero for a real file.
+    memset(buffer, 0, sizeof(buffer));
+    status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), FileInternalInformation);
+    TEST_CHECK_EQ(STATUS_SUCCESS, status);
+    TEST_CHECK_EQ(sizeof(LARGE_INTEGER), iosb.Information);
+    TEST_CHECK(*(LONGLONG *)buffer != 0);
+
+    status = gNtQueryInformationFile(file, &iosb, buffer, 2, FileInternalInformation);
+    TEST_CHECK_EQ((NTSTATUS)STATUS_INFO_LENGTH_MISMATCH, status);
+
+    // Ea: zero size. Access: granted mask. Mode: Wine reports 0x20.
+    status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), FileEaInformation);
+    TEST_CHECK_EQ(STATUS_SUCCESS, status);
+    TEST_CHECK_EQ(0, *(ULONG *)buffer);
+
+    status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), FileAccessInformation);
+    TEST_CHECK_EQ(STATUS_SUCCESS, status);
+    TEST_CHECK((*(ULONG *)buffer & GENERIC_READ) != 0 || (*(ULONG *)buffer & FILE_READ_DATA) != 0);
+
+    status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), FileModeInformation);
+    TEST_CHECK_EQ(STATUS_SUCCESS, status);
+    TEST_CHECK_EQ(0x20, *(ULONG *)buffer);
+
+    // EndOfFile matches Standard.
+    status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), FileEndOfFileInformation);
+    TEST_CHECK_EQ(STATUS_SUCCESS, status);
+    TEST_CHECK_EQ((LONGLONG)bytesWritten, *(LONGLONG *)buffer);
+}
+
+static void test_all_information(HANDLE file, size_t bytesWritten) {
+    IO_STATUS_BLOCK iosb;
+    unsigned char buffer[1024];
+    memset(buffer, 0, sizeof(buffer));
+    NTSTATUS status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), FileAllInformation);
+    TEST_CHECK_EQ(STATUS_SUCCESS, status);
+    TEST_CHECK(iosb.Information > 100);
+
+    // Basic attributes at offset 32, standard end-of-file at 48.
+    TEST_CHECK((*(ULONG *)(buffer + 32) & FILE_ATTRIBUTE_ARCHIVE) != 0);
+    TEST_CHECK_EQ((LONGLONG)bytesWritten, *(LONGLONG *)(buffer + 48));
+
+    status = gNtQueryInformationFile(file, &iosb, buffer, 10, FileAllInformation);
+    TEST_CHECK_EQ((NTSTATUS)STATUS_INFO_LENGTH_MISMATCH, status);
+
+    // Stat (34): basic then allocation/end-of-file/links. Wine lays
+    // the allocation field at +40 and end-of-file right after; wibo
+    // matches Wine here, but do not pin the offset beyond success and
+    // a nonzero end-of-file unless it equals the written size at +48.
+    memset(buffer, 0, sizeof(buffer));
+    status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), (FILE_INFORMATION_CLASS)34);
+    TEST_CHECK_EQ(STATUS_SUCCESS, status);
+    TEST_CHECK(*(LONGLONG *)(buffer + 48) != 0);
+
+    // Unsupported class keeps STATUS_INVALID_INFO_CLASS.
+    status = gNtQueryInformationFile(file, &iosb, buffer, sizeof(buffer), (FILE_INFORMATION_CLASS)999);
+    TEST_CHECK_EQ((NTSTATUS)0xC0000003L, status);
+}
+
 static void test_invalid_cases(HANDLE file) {
     IO_STATUS_BLOCK iosb;
     FILE_BASIC_INFORMATION basic;
@@ -153,6 +216,8 @@ int main(void) {
     TEST_CHECK(WriteFile(file, data, (DWORD)strlen(data), &written, NULL));
 
     test_basic_and_standard_information(file, written);
+    test_more_classes(file, written);
+    test_all_information(file, written);
     test_position_information(file, written);
 
     TEST_CHECK(SetFilePointer(file, 3, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER);

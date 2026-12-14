@@ -1022,6 +1022,172 @@ NTSTATUS WINAPI NtQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoSta
 		free(wide);
 		break;
 	}
+	case FileInternalInformation: {
+		if (Length < sizeof(FILE_INTERNAL_INFORMATION)) {
+			status = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		struct stat st = {0};
+		StatFetchResult statRes = fetchStat(obj, &st);
+		if (!statRes.ok) {
+			status = wibo_statusFromErrno(statRes.err != 0 ? statRes.err : EINVAL);
+			break;
+		}
+		PFILE_INTERNAL_INFORMATION info = (PFILE_INTERNAL_INFORMATION)FileInformation;
+		// Wine returns the inode in the low half; match that shape.
+		info->IndexNumber.QuadPart = (LONGLONG)st.st_ino;
+		IoStatusBlock->Information = sizeof(FILE_INTERNAL_INFORMATION);
+		break;
+	}
+	case FileEaInformation: {
+		if (Length < sizeof(FILE_EA_INFORMATION)) {
+			status = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		PFILE_EA_INFORMATION info = (PFILE_EA_INFORMATION)FileInformation;
+		info->EaSize = 0;
+		IoStatusBlock->Information = sizeof(FILE_EA_INFORMATION);
+		break;
+	}
+	case FileAccessInformation: {
+		if (Length < sizeof(FILE_ACCESS_INFORMATION)) {
+			status = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		HandleMeta meta = {0};
+		ObjectBase *ref = Handles_getWithFlag(wibo_handles(), FileHandle, Of_FsObject, &meta);
+		PFILE_ACCESS_INFORMATION info = (PFILE_ACCESS_INFORMATION)FileInformation;
+		info->AccessFlags = ref ? meta.grantedAccess : 0;
+		if (ref) {
+			ObjectBase_unref(ref);
+		}
+		IoStatusBlock->Information = sizeof(FILE_ACCESS_INFORMATION);
+		break;
+	}
+	case FileModeInformation: {
+		if (Length < sizeof(FILE_MODE_INFORMATION)) {
+			status = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		PFILE_MODE_INFORMATION info = (PFILE_MODE_INFORMATION)FileInformation;
+		info->Mode = 0x20; // FILE_OPEN | FILE_SYNCHRONOUS_IO_NONALERT shape Wine reports
+		IoStatusBlock->Information = sizeof(FILE_MODE_INFORMATION);
+		break;
+	}
+	case FileEndOfFileInformation: {
+		if (Length < sizeof(FILE_END_OF_FILE_INFORMATION)) {
+			status = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		struct stat st = {0};
+		StatFetchResult statRes = fetchStat(obj, &st);
+		if (!statRes.ok) {
+			status = wibo_statusFromErrno(statRes.err != 0 ? statRes.err : EINVAL);
+			break;
+		}
+		PFILE_END_OF_FILE_INFORMATION info = (PFILE_END_OF_FILE_INFORMATION)FileInformation;
+		info->EndOfFile.QuadPart = (LONGLONG)st.st_size;
+		IoStatusBlock->Information = sizeof(FILE_END_OF_FILE_INFORMATION);
+		break;
+	}
+	case FileAllInformation: {
+		// Basic+Standard+Internal+Ea+Access+Position+Mode+Alignment+Name.
+		// Each subfield follows the same length rules as its standalone
+		// class; a short buffer fails the whole query.
+		struct stat st = {0};
+		StatFetchResult statRes = fetchStat(obj, &st);
+		if (!statRes.ok) {
+			status = wibo_statusFromErrno(statRes.err != 0 ? statRes.err : EINVAL);
+			break;
+		}
+		char *windowsPath = NULL;
+		if (obj->canonicalPath) {
+			windowsPath = files_pathToWindows(obj->canonicalPath);
+		}
+		char *volumeRelative = volumeRelativePath(windowsPath);
+		free(windowsPath);
+		uint16_t *wide = stringToWideString(volumeRelative, SIZE_MAX);
+		free(volumeRelative);
+		size_t bytesRequired = wstrlen(wide) * sizeof(uint16_t);
+		size_t fixedSize = offsetof(FILE_ALL_INFORMATION, NameInformation) + sizeof(ULONG);
+		if (Length < fixedSize + bytesRequired) {
+			free(wide);
+			status = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		FILE_ALL_INFORMATION *all = (FILE_ALL_INFORMATION *)FileInformation;
+		memset(all, 0, fixedSize);
+		all->BasicInformation.CreationTime.QuadPart = timespecToFileTime(changeTimespec(&st));
+		all->BasicInformation.LastAccessTime.QuadPart = timespecToFileTime(accessTimespec(&st));
+		all->BasicInformation.LastWriteTime.QuadPart = timespecToFileTime(modifyTimespec(&st));
+		all->BasicInformation.ChangeTime.QuadPart = timespecToFileTime(changeTimespec(&st));
+		all->BasicInformation.FileAttributes = buildFileAttributes(&st);
+		all->StandardInformation.AllocationSize.QuadPart = (LONGLONG)((unsigned long long)st.st_blocks * 512ULL);
+		all->StandardInformation.EndOfFile.QuadPart = (LONGLONG)st.st_size;
+		all->StandardInformation.NumberOfLinks = (ULONG)st.st_nlink;
+		all->StandardInformation.DeletePending = obj->deletePending ? TRUE : FALSE;
+		all->StandardInformation.Directory = S_ISDIR(st.st_mode) ? TRUE : FALSE;
+		all->InternalInformation.IndexNumber.QuadPart = (LONGLONG)st.st_ino;
+		all->EaInformation.EaSize = 0;
+		{
+			HandleMeta meta = {0};
+			ObjectBase *ref = Handles_getWithFlag(wibo_handles(), FileHandle, Of_FsObject, &meta);
+			all->AccessInformation.AccessFlags = ref ? meta.grantedAccess : 0;
+			if (ref) {
+				ObjectBase_unref(ref);
+			}
+			FileObject *file = (FileObject *)Handles_getWithFlag(wibo_handles(), FileHandle, Of_File, NULL);
+			all->PositionInformation.CurrentByteOffset.QuadPart = file ? (LONGLONG)file->filePos : 0;
+			if (file) {
+				ObjectBase_unref(&file->base.base);
+			}
+		}
+		all->ModeInformation.Mode = 0x20;
+		all->AlignmentInformation.AlignmentRequirement = 0;
+		all->NameInformation.FileNameLength = (ULONG)bytesRequired;
+		if (bytesRequired > 0) {
+			memcpy(all->NameInformation.FileName, wide, bytesRequired);
+		}
+		free(wide);
+		IoStatusBlock->Information = (ULONG)(fixedSize + bytesRequired);
+		break;
+	}
+	case FileStatInformation: {
+		// Layout: basic fields, attributes, allocation, end of file,
+		// link count, then delete/directory/reparse bytes. Reported
+		// size is the fixed part through EndOfFile plus links+flags
+		// as Wine computes it (see test_ntqueryfile.c).
+		struct stat st = {0};
+		StatFetchResult statRes = fetchStat(obj, &st);
+		if (!statRes.ok) {
+			status = wibo_statusFromErrno(statRes.err != 0 ? statRes.err : EINVAL);
+			break;
+		}
+		const size_t needed = 40 + 8 + 8 + 4 + 3;
+		if (Length < needed) {
+			status = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		unsigned char *out = (unsigned char *)FileInformation;
+		memset(out, 0, needed);
+		PFILE_BASIC_INFORMATION basic = (PFILE_BASIC_INFORMATION)out;
+		basic->CreationTime.QuadPart = timespecToFileTime(changeTimespec(&st));
+		basic->LastAccessTime.QuadPart = timespecToFileTime(accessTimespec(&st));
+		basic->LastWriteTime.QuadPart = timespecToFileTime(modifyTimespec(&st));
+		basic->ChangeTime.QuadPart = timespecToFileTime(changeTimespec(&st));
+		basic->FileAttributes = buildFileAttributes(&st);
+		LONGLONG alloc = (LONGLONG)((unsigned long long)st.st_blocks * 512ULL);
+		LONGLONG eof = (LONGLONG)st.st_size;
+		memcpy(out + 40, &alloc, sizeof(alloc));
+		memcpy(out + 48, &eof, sizeof(eof));
+		ULONG links = (ULONG)st.st_nlink;
+		memcpy(out + 56, &links, sizeof(links));
+		out[60] = obj->deletePending ? 1 : 0;
+		out[61] = S_ISDIR(st.st_mode) ? 1 : 0;
+		out[62] = 0;
+		IoStatusBlock->Information = (ULONG)needed;
+		break;
+	}
 	default:
 		DEBUG_LOG("FIXME: NtQueryInformationFile: Unsupported info class");
 		status = STATUS_INVALID_INFO_CLASS;
