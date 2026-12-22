@@ -1,23 +1,26 @@
-# wibo
+# wibo64
 
 A minimal, low-fuss wrapper that runs simple command-line Windows
 programs on Linux and macOS. It supports PE32 (i386) and PE32+
 (x86_64) programs. It was developed to run Windows compilers faster
 than Wine.
 
-Download the latest release from [GitHub releases][releases] or
-build from source.
+This is a fork of https://github.com/decompals/wibo .
 
-[releases]: https://github.com/decompals/wibo/releases
+Translated from C++ to C for smaller compile times and binaries,
+with dependencies on mimalloc and libclang removed.
+A C compiler and libc is all you need.
 
-Release builds (each runtime is a separate file in the artifact):
+Further improvements over upstream:
+- complete support for C++ exception handling and unwinding
+- greatly improved API surface for built-in DLLs.
+- possibility to bundle the launcher and a windows CLI tool and
+  its DLLs into a single ELF binary.
 
-- `wibo-i686-wibo32`: Linux, 32-bit ELF; runs PE32 programs (static
-  binary)
-- `wibo-x86_64-wibo32`: Linux, 64-bit ELF; runs PE32 programs
-  (static binary, experimental)
-- `wibo-x86_64-wibo64`: Linux, 64-bit ELF; runs PE32+ programs
-- `wibo-macos`: macOS x86_64; experimental, Rosetta 2 supported
+currently this runs all MSVC cli tools from MSVC6-15 (32 and 64bit)
+as well as PellesC 8-15, and the proprietary Intel (R) NPU SHAVE compiler,
+without requiring any DLLs borrowed from wine.
+
 
 ## Building
 
