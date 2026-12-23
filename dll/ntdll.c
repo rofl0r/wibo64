@@ -266,13 +266,15 @@ static bool oaName(HANDLE rootDir, GUEST_PTR objectName, char **winPathOut) {
 
 NTSTATUS WINAPI NtCreateFile(HANDLE *FileHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
 							 PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize, ULONG FileAttributes,
-							 ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, ULONG EaBufferLength) {
+							 ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer,
+							 ULONG EaBufferLength) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("NtCreateFile(%p, %lx, %p, %p, %p, %lx, %lx, %lu, %lx, %lu) ", (void *)FileHandle,
 			  (unsigned long)DesiredAccess, (void *)ObjectAttributes, (void *)IoStatusBlock,
 			  (void *)AllocationSize, (unsigned long)FileAttributes, (unsigned long)ShareAccess,
 			  (unsigned long)CreateDisposition, (unsigned long)CreateOptions, (unsigned long)EaBufferLength);
 	(void)AllocationSize;
+	(void)EaBuffer;
 	(void)EaBufferLength;
 	if (!FileHandle || !ObjectAttributes || !IoStatusBlock) {
 		return STATUS_INVALID_PARAMETER;
@@ -432,6 +434,38 @@ typedef struct {
 #define STATUS_NO_MORE_FILES_LOCAL ((NTSTATUS)0x80000006u)
 #define STATUS_BUFFER_TOO_SMALL_LOCAL ((NTSTATUS)0xC0000023u)
 
+// Callers fetch one entry per call, so the listing is read once per scan and kept on the DirectoryObject. Rereading it
+// for each entry made a scan quadratic in the directory size.
+static pthread_mutex_t g_directoryListingMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static DirectoryListing *readDirectoryListing(const char *path, const char *filter) {
+	DIR *dp = opendir(path);
+	if (!dp) {
+		return NULL;
+	}
+	DirectoryListing *listing = xcalloc(1, sizeof(*listing));
+	size_t capacity = 0;
+	struct dirent *de;
+	while ((de = readdir(dp)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+			continue;
+		}
+		if (filter && strcasecmp(de->d_name, filter) != 0) {
+			continue;
+		}
+		if (listing->count == capacity) {
+			capacity = capacity ? capacity * 2 : 16;
+			listing->items = xrealloc(listing->items, capacity * sizeof(*listing->items));
+		}
+		DirectoryMatch *match = &listing->items[listing->count++];
+		match->name = xstrdup(de->d_name);
+		memset(&match->st, 0, sizeof(match->st));
+		fstatat(dirfd(dp), de->d_name, &match->st, 0);
+	}
+	closedir(dp);
+	return listing;
+}
+
 NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
 									 PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
 									 FILE_INFORMATION_CLASS FileInformationClass, BOOLEAN ReturnSingleEntry,
@@ -488,54 +522,29 @@ NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcR
 			filter = wideStringToString(buf, (int)(fn->Length / sizeof(WCHAR)));
 		}
 	}
+	pthread_mutex_lock(&g_directoryListingMutex);
 	if (RestartScan) {
 		dir->enumCookie = 0;
 	}
-	const char *dirPath = dir->base.canonicalPath ? dir->base.canonicalPath : ".";
-	DIR *dp = opendir(dirPath);
-	if (!dp) {
-		free(filter);
-		ObjectBase_unref(ref);
-		IoStatusBlock->Status = (NTSTATUS)0xC000003Au; // STATUS_OBJECT_PATH_NOT_FOUND
-		return IoStatusBlock->Status;
+	if (dir->enumCookie == 0 || !dir->listing) {
+		DirectoryListing *listing = readDirectoryListing(dir->base.canonicalPath ? dir->base.canonicalPath : ".", filter);
+		if (!listing) {
+			pthread_mutex_unlock(&g_directoryListingMutex);
+			free(filter);
+			ObjectBase_unref(ref);
+			IoStatusBlock->Status = (NTSTATUS)0xC000003Au; // STATUS_OBJECT_PATH_NOT_FOUND
+			return IoStatusBlock->Status;
+		}
+		DirectoryListing_free(dir->listing);
+		dir->listing = listing;
 	}
-
-	// Collect matching entries first so NextEntryOffset can be set
-	// correctly in one packing pass. Directories here are small.
-	typedef struct {
-		char *name;
-		struct stat st;
-	} DirMatch;
-	DirMatch *matches = NULL;
-	size_t nMatches = 0, capMatches = 0;
-	struct dirent *de;
-	while ((de = readdir(dp)) != NULL) {
-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-			continue;
-		}
-		if (filter && strcasecmp(de->d_name, filter) != 0) {
-			continue;
-		}
-		if (nMatches == capMatches) {
-			capMatches = capMatches ? capMatches * 2 : 16;
-			matches = xrealloc(matches, capMatches * sizeof(*matches));
-		}
-		matches[nMatches].name = xstrdup(de->d_name);
-		char childPath[4096];
-		snprintf(childPath, sizeof(childPath), "%s/%s", dirPath, de->d_name);
-		memset(&matches[nMatches].st, 0, sizeof(matches[nMatches].st));
-		stat(childPath, &matches[nMatches].st);
-		nMatches++;
-	}
-	closedir(dp);
 	free(filter);
+	const DirectoryMatch *matches = dir->listing->items;
+	const size_t nMatches = dir->listing->count;
 
 	size_t skip = (size_t)dir->enumCookie;
 	if (skip >= nMatches) {
-		for (size_t i = 0; i < nMatches; i++) {
-			free(matches[i].name);
-		}
-		free(matches);
+		pthread_mutex_unlock(&g_directoryListingMutex);
 		ObjectBase_unref(ref);
 		IoStatusBlock->Status = STATUS_NO_MORE_FILES_LOCAL;
 		DEBUG_LOG("-> 0x%x (no more)\n", STATUS_NO_MORE_FILES_LOCAL);
@@ -549,7 +558,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcR
 	NTSTATUS status = STATUS_SUCCESS;
 
 	for (size_t idx = skip; idx < nMatches && consumed < take; idx++) {
-		DirMatch *m = &matches[idx];
+		const DirectoryMatch *m = &matches[idx];
 		uint16_t *wideName = stringToWideString(m->name, strlen(m->name));
 		size_t nameBytes = wstrlen(wideName) * sizeof(WCHAR);
 		size_t header = 0;
@@ -639,10 +648,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcR
 	}
 
 	dir->enumCookie = skip + consumed;
-	for (size_t i = 0; i < nMatches; i++) {
-		free(matches[i].name);
-	}
-	free(matches);
+	pthread_mutex_unlock(&g_directoryListingMutex);
 	ObjectBase_unref(ref);
 
 	if (status != STATUS_SUCCESS && written == 0) {

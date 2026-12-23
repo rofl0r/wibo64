@@ -16,6 +16,7 @@
 #include "kernel32/profileapi.h"		// IWYU pragma: export
 #include "kernel32/stringapiset.h"		// IWYU pragma: export
 #include "kernel32/synchapi.h"			// IWYU pragma: export
+#include "kernel32/threadpoolapiset.h"	// IWYU pragma: export
 #include "kernel32/sysinfoapi.h"		// IWYU pragma: export
 #include "kernel32/timezoneapi.h"		// IWYU pragma: export
 #include "kernel32/winbase.h"			// IWYU pragma: export

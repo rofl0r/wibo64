@@ -87,7 +87,8 @@ int CDECL longjmp(void *buf, int value);
 int CDECL _vsnprintf(char *buf, SIZE_T count, const char *format, void *ap);
 NTSTATUS WINAPI NtCreateFile(HANDLE *FileHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes,
 							 PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize, ULONG FileAttributes,
-							 ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, ULONG EaBufferLength);
+							 ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer,
+							 ULONG EaBufferLength);
 NTSTATUS WINAPI NtClose(HANDLE Handle);
 NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
 									 PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,

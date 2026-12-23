@@ -84,6 +84,7 @@ typedef struct {
 	DWORD allocationProtect;
 	DWORD type;
 	DWORD *pageProtect; // One entry per page; 0 means decommitted.
+	size_t committedPages;
 } VirtualAllocation;
 typedef VEC(VirtualAllocation) VirtualAllocationVec;
 
@@ -390,7 +391,9 @@ static void setPageProtect(VirtualAllocation *region, uintptr_t start, size_t le
 	const size_t firstPage = (start - region->base) / pageSize;
 	const size_t pageCount = length / pageSize;
 	for (size_t i = 0; i < pageCount; ++i) {
-		region->pageProtect[firstPage + i] = protect;
+		DWORD *entry = &region->pageProtect[firstPage + i];
+		region->committedPages += (size_t)(protect != 0) - (size_t)(*entry != 0);
+		*entry = protect;
 	}
 }
 
@@ -399,27 +402,18 @@ static void refreshGuestMappingLocked(const VirtualAllocation *region) {
 		return;
 	}
 	const size_t pageCount = region->size / wibo_heap_systemPageSize();
-	bool allCommitted = true;
-	bool anyCommitted = false;
-	DWORD firstProtect = 0;
-	bool uniformProtect = true;
-	for (size_t i = 0; i < pageCount; ++i) {
-		DWORD pageProtect = region->pageProtect[i];
-		if (pageProtect == 0) {
-			allCommitted = false;
-			continue;
-		}
-		anyCommitted = true;
-		if (firstProtect == 0) {
-			firstProtect = pageProtect;
-		} else if (firstProtect != pageProtect) {
-			uniformProtect = false;
-		}
-	}
-	DWORD state = allCommitted && anyCommitted ? MEM_COMMIT : MEM_RESERVE;
+	DWORD state = MEM_RESERVE;
 	DWORD protect = PAGE_NOACCESS;
-	if (state == MEM_COMMIT && uniformProtect && firstProtect != 0) {
-		protect = firstProtect;
+	// Guests commit huge reservations in small steps, so a partly committed region must not be scanned each time.
+	if (pageCount != 0 && region->committedPages == pageCount) {
+		state = MEM_COMMIT;
+		protect = region->pageProtect[0];
+		for (size_t i = 1; i < pageCount; ++i) {
+			if (region->pageProtect[i] != protect) {
+				protect = PAGE_NOACCESS;
+				break;
+			}
+		}
 	}
 	DWORD allocationProtect = region->allocationProtect != 0 ? region->allocationProtect : PAGE_NOACCESS;
 	recordGuestMappingLocked(region->base, region->size, allocationProtect, state, protect, region->type);
@@ -704,6 +698,7 @@ static VmStatus reserveRegionLocked(void *requestedAddress, size_t requestedSize
 		for (size_t i = 0; i < length / pageSize; ++i) {
 			allocation.pageProtect[i] = protect;
 		}
+		allocation.committedPages = length / pageSize;
 	}
 	VirtualAllocation *region = virtualAllocationInsert(allocation);
 	refreshGuestMappingLocked(region);
@@ -749,12 +744,10 @@ static VmStatus commitRangeLocked(void *requestedAddress, size_t requestedSize, 
 		}
 		uintptr_t runBase = start + runStart * pageSize;
 		size_t runLength = (i - runStart) * pageSize;
-		void *res = mmap((void *)runBase, runLength, posixProtectFromWin32(protect),
-						 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-		if (res == MAP_FAILED) {
+		// Reserved and decommitted pages are untouched PROT_NONE mappings, so they read as zero once accessible.
+		if (mprotect((void *)runBase, runLength, posixProtectFromWin32(protect)) != 0) {
 			return vmStatusFromErrno(errno);
 		}
-		setVirtualAllocationName(res, runLength, "wibo guest committed");
 		setPageProtect(region, runBase, runLength, protect);
 	}
 
@@ -1497,13 +1490,13 @@ static bool doFree(void *ptr) {
 }
 
 struct Heap {
-	uint32_t threadId;
+	pthread_mutex_t mutex; // guards internal; any thread may use the heap
 	HeapInternal internal;
 };
 
 Heap *Heap_create(void) {
 	Heap *heap = xmalloc(sizeof *heap);
-	heap->threadId = wibo_getThreadId();
+	pthread_mutex_init(&heap->mutex, NULL);
 	heap->internal.heapTag = atomic_fetch_add(&g_heapTag, 1);
 	heap->internal.arenaHint = 0;
 	heap->internal.heaps.data = NULL;
@@ -1516,36 +1509,31 @@ void Heap_destroy(Heap *heap) {
 	if (!heap) {
 		return;
 	}
-	if (wibo_getThreadId() != heap->threadId) {
-		DEBUG_LOG("heap: ~Heap() failed; heap owned by another thread\n");
-	} else {
-		for (size_t i = 0; i < heap->internal.heaps.len; ++i) {
-			if (heap->internal.heaps.data[i]) {
-				subHeapDestroy(heap->internal.heaps.data[i]);
-			}
+	for (size_t i = 0; i < heap->internal.heaps.len; ++i) {
+		if (heap->internal.heaps.data[i]) {
+			subHeapDestroy(heap->internal.heaps.data[i]);
 		}
 	}
 	vec_free(&heap->internal.heaps);
+	pthread_mutex_destroy(&heap->mutex);
 	free(heap);
 }
 
 void *Heap_malloc(Heap *heap, size_t size) {
-	if (wibo_getThreadId() != heap->threadId) {
-		DEBUG_LOG("heap: malloc(%zu) failed; heap owned by another thread\n", size);
-		return NULL;
-	}
-	return doAlloc(&heap->internal, size);
+	pthread_mutex_lock(&heap->mutex);
+	void *ptr = doAlloc(&heap->internal, size);
+	pthread_mutex_unlock(&heap->mutex);
+	return ptr;
 }
 
 void *Heap_realloc(Heap *heap, void *ptr, size_t newSize) {
-	if (wibo_getThreadId() != heap->threadId) {
-		DEBUG_LOG("heap: realloc(%p, %zu) failed; heap owned by another thread\n", ptr, newSize);
-		return NULL;
-	}
-	return doRealloc(&heap->internal, ptr, newSize);
+	pthread_mutex_lock(&heap->mutex);
+	void *ret = doRealloc(&heap->internal, ptr, newSize);
+	pthread_mutex_unlock(&heap->mutex);
+	return ret;
 }
 
-// Matches the C++ original: freeing does not check the owning thread.
+// Blocks are freed under the arena lock, so the heap lock is not needed.
 bool Heap_free(Heap *heap, void *ptr) {
 	(void)heap;
 	return doFree(ptr);

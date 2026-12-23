@@ -30,6 +30,27 @@ GUEST_PTR WINAPI SysAllocString(LPCWSTR psz) {
 	return toGuestPtr(block + 4);
 }
 
+GUEST_PTR WINAPI SysAllocStringLen(LPCWSTR psz, UINT len) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SysAllocStringLen(%p, %u)\n", psz, len);
+	if (len > (UINT32_MAX - 6) / sizeof(uint16_t)) {
+		return GUEST_NULL;
+	}
+	const uint32_t bytes = (uint32_t)(len * sizeof(uint16_t));
+	uint8_t *block = (uint8_t *)wibo_heap_guestMalloc((size_t)bytes + 6);
+	if (!block) {
+		return GUEST_NULL;
+	}
+	memcpy(block, &bytes, 4);
+	if (psz) {
+		memcpy(block + 4, psz, bytes);
+	} else {
+		memset(block + 4, 0, bytes);
+	}
+	memset(block + 4 + bytes, 0, sizeof(uint16_t));
+	return toGuestPtr(block + 4);
+}
+
 void WINAPI SysFreeString(LPWSTR bstrString) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("SysFreeString(%p)\n", bstrString);
@@ -84,6 +105,8 @@ static void *resolveByOrdinal(uint16_t ordinal) {
 	switch (ordinal) {
 	case 2:
 		return (void *)thunk_oleaut32_SysAllocString;
+	case 4:
+		return (void *)thunk_oleaut32_SysAllocStringLen;
 	case 6:
 		return (void *)thunk_oleaut32_SysFreeString;
 	case 7:

@@ -110,8 +110,8 @@ typedef struct {
 static const ApiSetEntry kApiSet[] = {
 	{"api-ms-win-core-crt-l1-1-0.dll", "msvcrt.dll"},
 	{"api-ms-win-core-crt-l2-1-0.dll", "msvcrt.dll"},
-	{"api-ms-win-crt-conio-l1-1-0.dll", "msvcrt.dll"},
-	{"api-ms-win-crt-convert-l1-1-0.dll", "msvcrt.dll"},
+	{"api-ms-win-crt-conio-l1-1-0.dll", "ucrtbase.dll"},
+	{"api-ms-win-crt-convert-l1-1-0.dll", "ucrtbase.dll"},
 	{"api-ms-win-crt-environment-l1-1-0.dll", "ucrtbase.dll"},
 	{"api-ms-win-crt-filesystem-l1-1-0.dll", "ucrtbase.dll"},
 	{"api-ms-win-crt-heap-l1-1-0.dll", "ucrtbase.dll"},
@@ -1267,6 +1267,10 @@ static void collectThreadNotificationTargetsCallback(const void *key, size_t key
 // Must be called with the registry lock held.
 static void collectThreadNotificationTargets(ModuleRegistry *reg, PtrVec *targets) {
 	hashmap_foreach(reg->modulesByKey, collectThreadNotificationTargetsCallback, targets);
+	// The executable has no DllMain, but its static TLS needs a block in every thread too.
+	if (wibo_mainModule && wibo_mainModule->tlsInfo.hasTls) {
+		vec_push(targets, wibo_mainModule);
+	}
 }
 
 void wibo_notifyDllThreadAttach(void) {

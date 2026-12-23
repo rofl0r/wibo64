@@ -309,7 +309,7 @@ enum { kRaiseSlotEbp = 0, kRaiseSlotEip = 4, kRaiseSlotEsp = 8 };
 __attribute__((no_stack_protector)) static bool resumeRaisedException(EXCEPTION_RECORD *record) {
 	TEB *teb = currentThreadTeb;
 	// Without a host-to-guest boundary, TEB.CurrentStackPointer is not a guest return slot.
-	if (!teb->GuestBoundary || (record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) {
+	if (!teb->GuestBoundary) {
 		return false;
 	}
 	uintptr_t slot = (uintptr_t)teb->CurrentStackPointer;
@@ -511,13 +511,13 @@ extern char wiboResumeGuest32[];
 // with esp = guest esp - 8, the flags to apply at [esp] and the landing
 // eip at [esp+4]. The stub switched rsp to the guest stack and stored both
 // below it before the far return, so this runs entirely on guest stack
-// state: popfl consumes the flags slot, then jmp *(esp) reaches the
-// landing with esp exact. Encoding: popfl (9d); jmp *(%esp) (ff 24 24).
+// state: popfl consumes the flags slot, then ret consumes the eip slot and
+// reaches the landing with esp exact. Encoding: popfl (9d); ret (c3).
 __asm__(".text\n"
 		".globl wiboEflagsTramp32\n"
 		".type wiboEflagsTramp32, @function\n"
 		"wiboEflagsTramp32:\n"
-		".byte 0x9d, 0xff, 0x24, 0x24\n"
+		".byte 0x9d, 0xc3\n"
 		".size wiboEflagsTramp32, .-wiboEflagsTramp32\n"
 		".previous\n");
 extern char wiboEflagsTramp32[];
@@ -1684,13 +1684,26 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 	if (!rec || !guestStackRange(teb, rec->guestSp, kRaiseSlotEsp)) {
 		unwindFailed("RtlUnwindEx called outside of a guest call", targetFrame);
 	}
+	// x86 Windows ignores TargetIp: RtlUnwind returns to its caller, still on the caller's stack. The MSVC runtime
+	// always passes its own return address, and its helpers need that stack. Any other TargetIp lands in the target.
+	const bool returnToCaller =
+		!exitUnwind && !hook && targetIp == *(const uint32_t *)(rec->guestSp + kRaiseSlotEip);
 	UnwindSite site;
 	memset(&site, 0, sizeof(site));
 	if (!exitUnwind) {
 		if (!unwindChainValid(teb, (uintptr_t)targetFrame)) {
 			unwindFailed("the target is not on the exception chain", targetFrame);
 		}
-		if (!findUnwindSite(teb, (uintptr_t)targetFrame, &site)) {
+		if (returnToCaller) {
+			// The caller's own frame resumes, so only the guest segment that holds the target is needed.
+			site.link = rec;
+			while (site.link && (uintptr_t)targetFrame >= (uintptr_t)site.link->boundary) {
+				site.link = (const GuestLink *)site.link->prev;
+			}
+			if (!site.link) {
+				unwindFailed("the target is not in a guest call", targetFrame);
+			}
+		} else if (!findUnwindSite(teb, (uintptr_t)targetFrame, &site)) {
 			unwindFailed("the target's guest frame is not reachable by frame pointers", targetFrame);
 		}
 	}
@@ -1751,6 +1764,14 @@ static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targ
 	state.ebp = (uint32_t)site.ebp;
 	state.eax = (uint32_t)returnValue;
 	linkGuestRegs(site.link, &state.ebx, &state.esi, &state.edi);
+	if (returnToCaller) {
+		// The handler that called RtlUnwind never returns to the dispatcher, so the links below the target are dropped
+		// here as well. A later exception would otherwise stop at the abandoned host-to-guest seam.
+		const uint32_t kArgBytes = 4 * sizeof(uint32_t);
+		state.esp = (uint32_t)(g0 + kRaiseSlotEsp) + kArgBytes;
+		state.ebp = *(const uint32_t *)(g0 + kRaiseSlotEbp);
+		linkGuestRegs(rec, &state.ebx, &state.esi, &state.edi);
+	}
 	state.fs = teb->CurrentFsSelector;
 	state.gs = teb->CurrentGsSelector;
 

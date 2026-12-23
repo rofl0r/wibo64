@@ -15,6 +15,7 @@ typedef struct SLIST_HEADER {
 LONG WINAPI InterlockedIncrement(LONG volatile *Addend);
 LONG WINAPI InterlockedDecrement(LONG volatile *Addend);
 LONG WINAPI InterlockedExchange(LONG volatile *Target, LONG Value);
+LONG WINAPI InterlockedExchangeAdd(LONG volatile *Addend, LONG Value);
 LONG WINAPI InterlockedCompareExchange(LONG volatile *Destination, LONG Exchange, LONG Comperand);
 long long WINAPI InterlockedCompareExchange64(long long volatile *Destination, long long Exchange, long long Comperand);
 void WINAPI InitializeSListHead(PSLIST_HEADER ListHead);

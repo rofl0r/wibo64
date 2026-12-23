@@ -66,6 +66,12 @@ typedef union RTL_SRWLOCK {
 
 #define SRWLOCK_INIT ((SRWLOCK){GUEST_NULL})
 
+typedef struct RTL_CONDITION_VARIABLE {
+	GUEST_PTR Ptr;
+} RTL_CONDITION_VARIABLE, CONDITION_VARIABLE, *PCONDITION_VARIABLE;
+
+#define CONDITION_VARIABLE_LOCKMODE_SHARED 0x1
+
 void WINAPI Sleep(DWORD dwMilliseconds);
 BOOL WINAPI SwitchToThread(void);
 HANDLE WINAPI CreateMutexA(LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCSTR lpName);
@@ -112,4 +118,10 @@ BOOLEAN WINAPI TryAcquireSRWLockShared(PSRWLOCK SRWLock);
 BOOL WINAPI WaitOnAddress(volatile VOID *Address, PVOID CompareAddress, SIZE_T AddressSize, DWORD dwMilliseconds);
 void WINAPI WakeByAddressSingle(PVOID Address);
 void WINAPI WakeByAddressAll(PVOID Address);
-
+void WINAPI InitializeConditionVariable(PCONDITION_VARIABLE ConditionVariable);
+void WINAPI WakeConditionVariable(PCONDITION_VARIABLE ConditionVariable);
+void WINAPI WakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable);
+BOOL WINAPI SleepConditionVariableCS(PCONDITION_VARIABLE ConditionVariable, LPCRITICAL_SECTION CriticalSection,
+									 DWORD dwMilliseconds);
+BOOL WINAPI SleepConditionVariableSRW(PCONDITION_VARIABLE ConditionVariable, PSRWLOCK SRWLock, DWORD dwMilliseconds,
+									  ULONG Flags);

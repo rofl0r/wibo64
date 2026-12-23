@@ -111,6 +111,7 @@ static __thread ThreadObject *g_currentThreadObject = NULL;
 typedef struct {
 	ThreadObject *obj;
 	LPTHREAD_START_ROUTINE entry;
+	void (*hostEntry)(void); // runs instead of entry when set
 	LPVOID userData;
 	size_t guestStackSize;
 } ThreadStartData;
@@ -164,7 +165,9 @@ static void *threadTrampoline(void *param) {
 	wibo_notifyDllThreadAttach();
 	DEBUG_LOG("Calling thread entry %p with userData %p\n", (void *)data.entry, data.userData);
 	DWORD result = 0;
-	if (data.entry) {
+	if (data.hostEntry) {
+		data.hostEntry();
+	} else if (data.entry) {
 		result = call_LPTHREAD_START_ROUTINE(data.entry, data.userData);
 	}
 	DEBUG_LOG("Thread exiting with code %u\n", result);
@@ -565,13 +568,8 @@ HRESULT WINAPI SetThreadDescription(HANDLE hThread, LPCWSTR lpThreadDescription)
 	return S_OK;
 }
 
-HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwStackSize,
-						   LPTHREAD_START_ROUTINE lpStartAddress, LPVOID lpParameter, DWORD dwCreationFlags,
-						   LPDWORD lpThreadId) {
-	HOST_CONTEXT_GUARD();
-	DEBUG_LOG("CreateThread(%p, %zu, %p, %p, %u, %p)\n", lpThreadAttributes, dwStackSize, (void *)lpStartAddress,
-			  lpParameter, dwCreationFlags, lpThreadId);
-	(void)lpThreadAttributes;
+static HANDLE startThread(SIZE_T dwStackSize, LPTHREAD_START_ROUTINE lpStartAddress, void (*hostEntry)(void),
+						  LPVOID lpParameter, DWORD dwCreationFlags, LPDWORD lpThreadId) {
 	const DWORD SUPPORTED_FLAGS = CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION;
 	if ((dwCreationFlags & ~SUPPORTED_FLAGS) != 0) {
 		DEBUG_LOG("CreateThread: unsupported creation flags 0x%x\n", dwCreationFlags);
@@ -587,6 +585,7 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwSt
 	ThreadStartData *startData = xmalloc(sizeof(*startData));
 	startData->obj = obj;
 	startData->entry = lpStartAddress;
+	startData->hostEntry = hostEntry;
 	startData->userData = lpParameter;
 
 	pthread_attr_t attr;
@@ -654,6 +653,25 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwSt
 	}
 
 	return Handles_alloc(wibo_handles(), &obj->base.base, THREAD_ALL_ACCESS, 0);
+}
+
+HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes, SIZE_T dwStackSize,
+						   LPTHREAD_START_ROUTINE lpStartAddress, LPVOID lpParameter, DWORD dwCreationFlags,
+						   LPDWORD lpThreadId) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("CreateThread(%p, %zu, %p, %p, %u, %p)\n", lpThreadAttributes, dwStackSize, (void *)lpStartAddress,
+			  lpParameter, dwCreationFlags, lpThreadId);
+	(void)lpThreadAttributes;
+	return startThread(dwStackSize, lpStartAddress, NULL, lpParameter, dwCreationFlags, lpThreadId);
+}
+
+bool kernel32_startHostWorker(void (*entry)(void)) {
+	HANDLE handle = startThread(0, NULL, entry, NULL, 0, NULL);
+	if (handle == NO_HANDLE || handle == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	CloseHandle(handle);
+	return true;
 }
 
 // Terminates the current thread with dwExitCode, running the DLL detach

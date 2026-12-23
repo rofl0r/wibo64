@@ -3,9 +3,15 @@
 #include "common.h"
 #include "context.h"
 #include "errors.h"
+#include "heap.h"
 #include "modules.h"
+#include "ole32_trampolines.h"
+#include "strutil.h"
 
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/random.h>
 #include <unistd.h>
 
@@ -158,11 +164,157 @@ HRESULT WINAPI CoInitialize(LPVOID pvReserved) {
 	return 0; // S_OK
 }
 
+void WINAPI CoUninitialize(void) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("STUB: CoUninitialize()\n");
+}
+
+static const GUID kClsidMultiLanguage = {
+	0x275c23e2, 0x3747, 0x11d0, {0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46}};
+static const GUID kIidMultiLanguage = {0x275c23e1, 0x3747, 0x11d0, {0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46}};
+static const GUID kIidMultiLanguage2 = {0xdccfc164, 0x2b38, 0x11d2, {0xb7, 0xec, 0x00, 0xc0, 0x4f, 0x8f, 0x5d, 0x9a}};
+static const GUID kIidUnknown = {0, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+
+static bool guidEquals(const GUID *a, const GUID *b) { return memcmp(a, b, sizeof(*a)) == 0; }
+
+typedef struct {
+	UINT uiCodePage;
+	UINT uiInternetEncoding;
+	WCHAR wszCharset[50];
+} MIMECSETINFO;
+
+typedef struct {
+	const char *name;
+	UINT codePage;
+	const char *canonical;
+} CharsetEntry;
+
+static const CharsetEntry kCharsets[] = {
+	{"utf-8", 65001, "utf-8"},
+	{"utf8", 65001, "utf-8"},
+	{"unicode-1-1-utf-8", 65001, "utf-8"},
+	{"utf-16", 1200, "utf-16"},
+	{"utf-16le", 1200, "utf-16"},
+	{"unicode", 1200, "utf-16"},
+	{"utf-16be", 1201, "utf-16be"},
+	{"us-ascii", 20127, "us-ascii"},
+	{"ascii", 20127, "us-ascii"},
+	{"iso-8859-1", 28591, "iso-8859-1"},
+	{"latin1", 28591, "iso-8859-1"},
+	{"windows-1252", 1252, "windows-1252"},
+	{"cp1252", 1252, "windows-1252"},
+	{"ks_c_5601-1987", 949, "ks_c_5601-1987"},
+	{"euc-kr", 949, "euc-kr"},
+	{"cp949", 949, "euc-kr"},
+	{"shift_jis", 932, "shift_jis"},
+	{"shift-jis", 932, "shift_jis"},
+	{"sjis", 932, "shift_jis"},
+	{"cp932", 932, "shift_jis"},
+	{"gb2312", 936, "gb2312"},
+	{"gbk", 936, "gb2312"},
+	{"cp936", 936, "gb2312"},
+	{"big5", 950, "big5"},
+	{"cp950", 950, "big5"},
+};
+
+enum { kMLangSlotCount = 30, kMLangGetCharsetInfoSlot = 7 };
+
+static GUEST_PTR *g_multiLanguage;
+static pthread_once_t g_multiLanguageOnce = PTHREAD_ONCE_INIT;
+
+// One stateless object serves every caller, so AddRef and Release do not count.
+static void createMultiLanguage(void) {
+	GUEST_PTR *object = wibo_heap_guestMalloc(sizeof(GUEST_PTR) * (1 + kMLangSlotCount));
+	if (!object) {
+		return;
+	}
+	GUEST_PTR *vtable = object + 1;
+	for (int i = 0; i < kMLangSlotCount; ++i) {
+		vtable[i] = toGuestPtr((void *)thunk_ole32_MLang_Unsupported);
+	}
+	vtable[0] = toGuestPtr((void *)thunk_ole32_MLang_QueryInterface);
+	vtable[1] = toGuestPtr((void *)thunk_ole32_MLang_AddRef);
+	vtable[2] = toGuestPtr((void *)thunk_ole32_MLang_Release);
+	vtable[kMLangGetCharsetInfoSlot] = toGuestPtr((void *)thunk_ole32_MLang_GetCharsetInfo);
+	object[0] = toGuestPtr(vtable);
+	g_multiLanguage = object;
+}
+
+HRESULT WINAPI MLang_QueryInterface(PVOID self, const GUID *riid, GUEST_PTR *ppv) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("MLang_QueryInterface(%p, %p, %p)\n", self, riid, ppv);
+	if (!riid || !ppv) {
+		return E_INVALIDARG;
+	}
+	if (guidEquals(riid, &kIidUnknown) || guidEquals(riid, &kIidMultiLanguage) ||
+		guidEquals(riid, &kIidMultiLanguage2)) {
+		*ppv = toGuestPtr(self);
+		return 0; // S_OK
+	}
+	*ppv = GUEST_NULL;
+	return (HRESULT)0x80004002; // E_NOINTERFACE
+}
+
+ULONG WINAPI MLang_AddRef(PVOID self) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("MLang_AddRef(%p)\n", self);
+	return 2;
+}
+
+ULONG WINAPI MLang_Release(PVOID self) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("MLang_Release(%p)\n", self);
+	return 1;
+}
+
+HRESULT WINAPI MLang_GetCharsetInfo(PVOID self, LPCWSTR charset, PVOID info) {
+	HOST_CONTEXT_GUARD();
+	(void)self;
+	if (!charset || !info) {
+		return E_INVALIDARG;
+	}
+	char *name = wideStringToString(charset, -1);
+	const CharsetEntry *found = NULL;
+	for (size_t i = 0; i < sizeof(kCharsets) / sizeof(kCharsets[0]) && !found; ++i) {
+		if (strcasecmp(name, kCharsets[i].name) == 0) {
+			found = &kCharsets[i];
+		}
+	}
+	DEBUG_LOG("MLang_GetCharsetInfo(%s) -> %u\n", name, found ? found->codePage : 0);
+	free(name);
+	if (!found) {
+		return (HRESULT)0x80004005; // E_FAIL
+	}
+	MIMECSETINFO *result = info;
+	memset(result, 0, sizeof(*result));
+	result->uiCodePage = found->codePage;
+	result->uiInternetEncoding = found->codePage;
+	for (size_t i = 0; found->canonical[i]; ++i) {
+		result->wszCharset[i] = (WCHAR)found->canonical[i];
+	}
+	return 0; // S_OK
+}
+
+// The argument count of the method is unknown here, so a PE32 caller's stack could not be cleaned up on return.
+HRESULT WINAPI MLang_Unsupported(PVOID self) {
+	HOST_CONTEXT_GUARD();
+	(void)self;
+	fprintf(stderr, "wibo: call to an unimplemented IMultiLanguage method\n");
+	abort();
+}
+
 HRESULT WINAPI CoCreateInstance(const GUID *rclsid, LPVOID pUnkOuter, DWORD dwClsContext, const GUID *riid,
 								GUEST_PTR *ppv) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("STUB: CoCreateInstance(0x%x, %p, %d, 0x%x, %p)\n", rclsid->Data1, pUnkOuter, dwClsContext, riid->Data1,
 			  *ppv);
+	if (guidEquals(rclsid, &kClsidMultiLanguage)) {
+		pthread_once(&g_multiLanguageOnce, createMultiLanguage);
+		if (!g_multiLanguage) {
+			return (HRESULT)0x8007000E; // E_OUTOFMEMORY
+		}
+		return MLang_QueryInterface(g_multiLanguage, riid, ppv);
+	}
 	*ppv = 0;
 	// E_POINTER is returned when ppv is NULL, which isn't true here, but returning 1 results
 	// in a segfault with mwcceppc.exe when it's told to include directories that don't exist
@@ -215,8 +367,6 @@ int WINAPI StringFromGUID2(GUID *guid, LPWSTR buffer, int cbSize) {
 	}
 	return 39;
 }
-
-#include "ole32_trampolines.h"
 
 const ModuleStub lib_ole32 = {
 	.names =

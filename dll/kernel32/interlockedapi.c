@@ -29,6 +29,11 @@ LONG WINAPI InterlockedExchange(LONG volatile *Target, LONG Value) {
 	return __atomic_exchange_n(ptr, Value, __ATOMIC_SEQ_CST);
 }
 
+LONG WINAPI InterlockedExchangeAdd(LONG volatile *Addend, LONG Value) {
+	VERBOSE_LOG("InterlockedExchangeAdd(%p, %d)\n", Addend, Value);
+	return __atomic_fetch_add(Addend, Value, __ATOMIC_SEQ_CST);
+}
+
 LONG WINAPI InterlockedCompareExchange(LONG volatile *Destination, LONG Exchange, LONG Comperand) {
 	HOST_CONTEXT_GUARD();
 	VERBOSE_LOG("InterlockedCompareExchange(%p, %ld, %ld)\n", Destination, (long)Exchange, (long)Comperand);

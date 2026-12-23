@@ -1,5 +1,7 @@
 #include "winnls.h"
 
+#include "codepage.h"
+
 #include "context.h"
 #include "cutil.h"
 #include "errors.h"
@@ -445,17 +447,29 @@ LCID WINAPI LocaleNameToLCID(LPCWSTR lpName, DWORD dwFlags) {
 BOOL WINAPI GetCPInfo(UINT CodePage, LPCPINFO lpCPInfo) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("GetCPInfo(%u, %p)\n", CodePage, lpCPInfo);
-	(void)CodePage;
 
 	if (!lpCPInfo) {
 		kernel32_setLastError(ERROR_INVALID_PARAMETER);
 		return FALSE;
 	}
 
-	lpCPInfo->MaxCharSize = 1;
+	const bool doubleByte = kernel32_isDoubleByteCodePage(CodePage);
+	lpCPInfo->MaxCharSize = CodePage == 65001 ? 4 : doubleByte ? 2 : 1;
 	memset(lpCPInfo->DefaultChar, 0, MAX_DEFAULTCHAR);
 	lpCPInfo->DefaultChar[0] = '?';
 	memset(lpCPInfo->LeadByte, 0, MAX_LEADBYTES);
+	// LeadByte holds up to five inclusive ranges and ends with a zero pair.
+	size_t used = 0;
+	for (int b = 0x80; doubleByte && b < 0x100 && used + 2 < MAX_LEADBYTES; ++b) {
+		if (!IsDBCSLeadByteEx(CodePage, (BYTE)b)) {
+			continue;
+		}
+		lpCPInfo->LeadByte[used++] = (BYTE)b;
+		while (b + 1 < 0x100 && IsDBCSLeadByteEx(CodePage, (BYTE)(b + 1))) {
+			++b;
+		}
+		lpCPInfo->LeadByte[used++] = (BYTE)b;
+	}
 	return TRUE;
 }
 
