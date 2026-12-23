@@ -1187,7 +1187,15 @@ static void arenasUnlock(void) { pthread_mutex_unlock(&g_arenasMutex); }
 
 static bool createArenaLocked(size_t size) {
 	Arena arena = {0};
-	if (!mapArena(size, kLowMemoryStart, kHeapMax, true, "wibo heap arena", &arena.start, &arena.size)) {
+	bool mapped = mapArena(size, kLowMemoryStart, kHeapMax, true, "wibo heap arena", &arena.start, &arena.size);
+#ifdef WIBO_GUEST64
+	// Guest VirtualAlloc fills the address space from the bottom, so a guest that uses gigabytes leaves no room for
+	// an arena below kHeapMax. A Win64 guest accepts any address: continue at the top of its range.
+	if (!mapped) {
+		mapped = mapArena(size, kHeapMax, kTopDownStart, true, "wibo heap arena", &arena.start, &arena.size);
+	}
+#endif
+	if (!mapped) {
 		DEBUG_LOG("heap: failed to find free mapping for arena\n");
 		return false;
 	}
