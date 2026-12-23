@@ -182,6 +182,37 @@ static void test_local_filetime_conversions(void) {
     TEST_CHECK_EQ(utc_time.wSecond, utc_from_roundtrip.wSecond);
 }
 
+static void test_systemtime_to_local(void) {
+    SYSTEMTIME utc_time = {
+        .wYear = 2026,
+        .wMonth = 7,
+        .wDay = 15,
+        .wHour = 23,
+        .wMinute = 30,
+        .wSecond = 5,
+        .wMilliseconds = 7
+    };
+
+    /* NULL means the current zone, like FileTimeToLocalFileTime */
+    FILETIME utc_ft, expected_ft, local_ft;
+    TEST_CHECK(SystemTimeToFileTime(&utc_time, &utc_ft));
+    TEST_CHECK(FileTimeToLocalFileTime(&utc_ft, &expected_ft));
+    SYSTEMTIME local_time = {0};
+    TEST_CHECK(SystemTimeToTzSpecificLocalTime(NULL, &utc_time, &local_time));
+    TEST_CHECK(SystemTimeToFileTime(&local_time, &local_ft));
+    TEST_CHECK_U64_EQ(filetime_to_u64(&expected_ft), filetime_to_u64(&local_ft));
+
+    /* UTC+5:30 without DST crosses midnight */
+    TIME_ZONE_INFORMATION zone = {.Bias = -330};
+    TEST_CHECK(SystemTimeToTzSpecificLocalTime(&zone, &utc_time, &local_time));
+    TEST_CHECK_EQ(16, local_time.wDay);
+    TEST_CHECK_EQ(4, local_time.wDayOfWeek);
+    TEST_CHECK_EQ(5, local_time.wHour);
+    TEST_CHECK_EQ(0, local_time.wMinute);
+    TEST_CHECK_EQ(5, local_time.wSecond);
+    TEST_CHECK_EQ(7, local_time.wMilliseconds);
+}
+
 int main(void) {
     test_systemtime_roundtrip();
     test_filetime_known_timestamp();
@@ -189,6 +220,7 @@ int main(void) {
     test_gettickcount_progresses();
     test_setfiletime_roundtrip();
     test_local_filetime_conversions();
+    test_systemtime_to_local();
     return 0;
 }
 
