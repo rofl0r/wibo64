@@ -218,6 +218,40 @@ BOOL WINAPI FileTimeToDosDateTime(const FILETIME *lpFileTime, LPWORD lpFatDate, 
 	return TRUE;
 }
 
+BOOL WINAPI SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATION *lpTimeZoneInformation,
+											const SYSTEMTIME *lpUniversalTime, LPSYSTEMTIME lpLocalTime) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("SystemTimeToTzSpecificLocalTime(%p, %p, %p)\n", lpTimeZoneInformation, lpUniversalTime, lpLocalTime);
+	if (!lpUniversalTime || !lpLocalTime) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	FILETIME universalFileTime;
+	if (!SystemTimeToFileTime(lpUniversalTime, &universalFileTime)) {
+		return FALSE;
+	}
+	FILETIME localFileTime;
+	if (!lpTimeZoneInformation) {
+		if (!FileTimeToLocalFileTime(&universalFileTime, &localFileTime)) {
+			return FALSE;
+		}
+		return FileTimeToSystemTime(&localFileTime, lpLocalTime);
+	}
+	int64_t seconds = 0;
+	uint32_t hundreds = 0;
+	if (!fileTimeToUnixParts(universalFileTime, &seconds, &hundreds)) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	// GetTimeZoneInformation reports Bias as the current offset, so apply it as-is.
+	int64_t localSeconds = seconds - (int64_t)lpTimeZoneInformation->Bias * 60;
+	if (!unixPartsToFileTime(localSeconds, hundreds, &localFileTime)) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	return FileTimeToSystemTime(&localFileTime, lpLocalTime);
+}
+
 static void copyTimeZoneName(WCHAR *dest, const char *src) {
 	if (!src) {
 		dest[0] = 0;
