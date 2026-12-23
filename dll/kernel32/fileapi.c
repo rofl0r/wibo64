@@ -1508,6 +1508,11 @@ HANDLE WINAPI CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShar
 		return INVALID_HANDLE_VALUE;
 	}
 
+	// cl.exe reports telemetry to vctip.exe. Without a reader it tries to start vctip.exe, which is a .NET program.
+	if (strncmp(lpFileName, "\\\\.\\pipe\\VCTIP_", 15) == 0) {
+		lpFileName = "Z:\\dev\\null";
+	}
+
 	HANDLE consoleHandle = INVALID_HANDLE_VALUE;
 	if (tryOpenConsoleDevice(dwDesiredAccess, dwShareMode, dwCreationDisposition, dwFlagsAndAttributes,
 							 &consoleHandle, lpFileName)) {

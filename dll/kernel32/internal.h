@@ -7,6 +7,7 @@
 #include "handles.h"
 #include "types.h"
 
+#include <sys/stat.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -99,13 +100,36 @@ static inline FileObject *FileObject_alloc(ObjectType type, int fd) {
 	return self;
 }
 
+typedef struct {
+	char *name;
+	struct stat st;
+} DirectoryMatch;
+
+typedef struct {
+	DirectoryMatch *items;
+	size_t count;
+} DirectoryListing;
+
+static inline void DirectoryListing_free(DirectoryListing *listing) {
+	if (!listing) {
+		return;
+	}
+	for (size_t i = 0; i < listing->count; i++) {
+		free(listing->items[i].name);
+	}
+	free(listing->items);
+	free(listing);
+}
+
 struct DirectoryObject {
 	FsObject base;
 	uint64_t enumCookie;
+	DirectoryListing *listing;
 };
 
 static inline void DirectoryObject_destroy(ObjectBase *base) {
 	DirectoryObject *self = (DirectoryObject *)base;
+	DirectoryListing_free(self->listing);
 	FsObject_free(&self->base);
 	free(self);
 }
@@ -269,7 +293,6 @@ static inline SemaphoreObject *SemaphoreObject_alloc(LONG initial, LONG maximum)
 struct HeapObject {
 	ObjectBase base;
 	Heap *heap; // NULL when no heap is attached
-	pthread_t owner;
 	DWORD createFlags;
 	SIZE_T initialSize;
 	SIZE_T maximumSize;
@@ -291,14 +314,11 @@ static inline HeapObject *HeapObject_alloc(Heap *heap) {
 	HeapObject *self = xcalloc(1, sizeof(*self));
 	ObjectBase_init(&self->base, ObjectType_Heap, HeapObject_destroy);
 	self->heap = heap;
-	self->owner = pthread_self();
 	return self;
 }
 
-static inline bool HeapObject_isOwner(const HeapObject *self) { return pthread_equal(self->owner, pthread_self()); }
-
 static inline bool HeapObject_canAccess(const HeapObject *self) {
-	return self->isProcessHeap || (HeapObject_isOwner(self) && self->heap != NULL);
+	return self->isProcessHeap || self->heap != NULL;
 }
 
 #define kPseudoCurrentProcessHandleValue ((HANDLE)-1)
@@ -363,6 +383,9 @@ bool kernel32_longjmpUnwind64(uint64_t targetFrame);
 // Terminates the current thread (exit-unwind landing). Implemented in
 // processthreadsapi.c next to ExitThread, whose body it shares.
 _Noreturn void kernel32_exitThreadInternal(DWORD dwExitCode);
+
+// Starts a detached guest-capable thread that runs a host function. Returns false when the thread cannot start.
+bool kernel32_startHostWorker(void (*entry)(void));
 
 _Noreturn static inline void kernel32_exitInternal(DWORD exitCode) {
 	DEBUG_LOG("exitInternal(%u)\n", exitCode);

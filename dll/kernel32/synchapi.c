@@ -1257,3 +1257,60 @@ BOOLEAN WINAPI TryAcquireSRWLockShared(PSRWLOCK SRWLock) {
 	}
 	return FALSE;
 }
+
+// The variable holds a wake counter. A sleeper reads it before it releases the lock, so a wake that arrives before the
+// sleeper blocks is not lost. The address buckets broadcast, so a single wake may wake several sleepers, which the API
+// permits as spurious wakeups.
+static uint32_t *conditionCounter(PCONDITION_VARIABLE cv) { return (uint32_t *)&cv->Ptr; }
+
+static void wakeConditionVariable(PCONDITION_VARIABLE cv) {
+	uint32_t *counter = conditionCounter(cv);
+	__atomic_fetch_add(counter, 1, __ATOMIC_ACQ_REL);
+	wakeAddressWaiters(counter);
+}
+
+void WINAPI InitializeConditionVariable(PCONDITION_VARIABLE ConditionVariable) {
+	DEBUG_LOG("InitializeConditionVariable(%p)\n", ConditionVariable);
+	ConditionVariable->Ptr = GUEST_NULL;
+}
+
+void WINAPI WakeConditionVariable(PCONDITION_VARIABLE ConditionVariable) {
+	VERBOSE_LOG("WakeConditionVariable(%p)\n", ConditionVariable);
+	wakeConditionVariable(ConditionVariable);
+}
+
+void WINAPI WakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable) {
+	VERBOSE_LOG("WakeAllConditionVariable(%p)\n", ConditionVariable);
+	wakeConditionVariable(ConditionVariable);
+}
+
+BOOL WINAPI SleepConditionVariableCS(PCONDITION_VARIABLE ConditionVariable, LPCRITICAL_SECTION CriticalSection,
+									 DWORD dwMilliseconds) {
+	VERBOSE_LOG("SleepConditionVariableCS(%p, %p, %u)\n", ConditionVariable, CriticalSection, dwMilliseconds);
+	uint32_t *counter = conditionCounter(ConditionVariable);
+	const uint32_t observed = __atomic_load_n(counter, __ATOMIC_ACQUIRE);
+	LeaveCriticalSection(CriticalSection);
+	BOOL woken = waitWhileEqual(counter, &observed, sizeof(observed), dwMilliseconds);
+	EnterCriticalSection(CriticalSection);
+	return woken;
+}
+
+BOOL WINAPI SleepConditionVariableSRW(PCONDITION_VARIABLE ConditionVariable, PSRWLOCK SRWLock, DWORD dwMilliseconds,
+									  ULONG Flags) {
+	VERBOSE_LOG("SleepConditionVariableSRW(%p, %p, %u, 0x%x)\n", ConditionVariable, SRWLock, dwMilliseconds, Flags);
+	const bool shared = (Flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+	uint32_t *counter = conditionCounter(ConditionVariable);
+	const uint32_t observed = __atomic_load_n(counter, __ATOMIC_ACQUIRE);
+	if (shared) {
+		ReleaseSRWLockShared(SRWLock);
+	} else {
+		ReleaseSRWLockExclusive(SRWLock);
+	}
+	BOOL woken = waitWhileEqual(counter, &observed, sizeof(observed), dwMilliseconds);
+	if (shared) {
+		AcquireSRWLockShared(SRWLock);
+	} else {
+		AcquireSRWLockExclusive(SRWLock);
+	}
+	return woken;
+}

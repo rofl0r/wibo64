@@ -113,6 +113,13 @@ handler half-run.
    record. `TEB.GuestCallFrame` is set to the record's `prev`, and
    `TEB.GuestBoundary` to its `boundary`. `TEB.ExceptionList` is the target.
 
+When the target IP is the caller's own return address, as in all MSVC runtime
+code, steps 4 and 6 differ. x86 Windows ignores the target IP and returns to
+the caller, so the landing resumes the caller's frame with its arguments
+popped. The caller's frame needs no EBP chain. The TEB fields still come from
+the record whose guest segment holds the target, because the dispatcher that
+called the handler never resumes.
+
 Landing paths:
 
 - **i386 host** (`wiboLandGuest`): loads the guest fs/gs selectors from the TEB,

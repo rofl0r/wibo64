@@ -68,5 +68,6 @@ void WINAPI VariantInit(VARIANT *pvarg);
 HRESULT WINAPI VariantClear(VARIANT *pvarg);
 
 GUEST_PTR WINAPI SysAllocString(LPCWSTR psz);
+GUEST_PTR WINAPI SysAllocStringLen(LPCWSTR psz, UINT len);
 void WINAPI SysFreeString(LPWSTR bstrString);
 UINT WINAPI SysStringLen(LPCWSTR pbstr);

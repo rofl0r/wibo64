@@ -162,7 +162,7 @@ BOOL WINAPI HeapDestroy(HANDLE hHeap) {
 	HOST_CONTEXT_GUARD();
 	DEBUG_LOG("HeapDestroy(%p)\n", hHeap);
 	HeapObject *record = heapObjectFromHandle(hHeap);
-	if (!record || !HeapObject_isOwner(record) || record->isProcessHeap) {
+	if (!record || record->isProcessHeap) {
 		kernel32_setLastError(ERROR_INVALID_HANDLE);
 		releaseHeapObject(record);
 		return FALSE;

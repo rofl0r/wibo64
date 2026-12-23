@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds test/msvc64/test_*.c and test_*.cpp with the MSVC x64 command-line
 # tools and runs the resulting executables under wibo64. Each test returns 0
-# when it passes. The compiler itself runs under Wine: wibo64 cannot run
-# cl.exe yet because it imports UCRT symbols wibo does not provide. See
+# when it passes. The compiler itself runs under Wine here. wibo64 can run
+# it too when an x64 ucrtbase.dll is beside cl.exe. See
 # docs/msvc64-toolchain.md.
 #
 # C fixtures link against wibo's generated import libraries with the

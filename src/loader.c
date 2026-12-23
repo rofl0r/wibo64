@@ -630,7 +630,6 @@ static bool loadPEFromSource(Executable *executable, const PeInputView *source, 
 	executable->imageBase = allocatedBase;
 	executable->relocationDelta =
 		(intptr_t)((uintptr_t)executable->imageBase - (uintptr_t)optional.imageBase);
-	memset(executable->imageBase, 0, optional.sizeOfImage);
 	vec_clear(&executable->sections);
 
 	uintptr_t imageBaseAddr = (uintptr_t)executable->imageBase;

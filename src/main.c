@@ -15,6 +15,7 @@
 #include "version_info.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +23,9 @@
 
 typedef VEC(const char *) ConstStrVec;
 
+#ifndef WIBO_GUEST64
 static const size_t kGuestStackTopHeadroom = 4096;
+#endif
 
 char **wibo_argv;
 int wibo_argc;
@@ -70,6 +73,40 @@ void wibo_destroyTib(TEB *tibPtr) {
 	wibo_heap_guestFree(tibPtr);
 }
 
+#ifdef WIBO_GUEST64
+// PE32+ guests run on the host stack of the current thread, so the TIB must describe that stack. __chkstk touches each
+// page from StackLimit down to the new stack pointer. With bounds of some other region it wrote into unrelated or
+// unmapped memory whenever the host stack was placed below that region.
+void wibo_initializeTibStackInfoSized(TEB *tibPtr, size_t stackSizeBytes) {
+	(void)stackSizeBytes;
+	if (!tibPtr) {
+		return;
+	}
+	void *limit = NULL;
+	size_t size = 0;
+#ifdef __APPLE__
+	size = pthread_get_stacksize_np(pthread_self());
+	limit = (char *)pthread_get_stackaddr_np(pthread_self()) - size;
+#else
+	pthread_attr_t attr;
+	int rc = pthread_getattr_np(pthread_self(), &attr);
+	if (rc == 0) {
+		rc = pthread_attr_getstack(&attr, &limit, &size);
+		pthread_attr_destroy(&attr);
+	}
+	if (rc != 0) {
+		fprintf(stderr, "Failed to query the thread stack: %s\n", strerror(rc));
+		abort();
+	}
+#endif
+	tibPtr->Tib.StackLimit = toGuestPtr(limit);
+	tibPtr->Tib.StackBase = toGuestPtr((char *)limit + size);
+	tibPtr->DeallocationStack = toGuestPtr(limit);
+	tibPtr->CurrentStackPointer = NULL;
+	DEBUG_LOG("initializeTibStackInfo: using host stack base=%p limit=%p\n", (void *)(uintptr_t)tibPtr->Tib.StackBase,
+			  (void *)(uintptr_t)tibPtr->Tib.StackLimit);
+}
+#else
 // Guest stack reservation for a thread. Windows rounds the reserve size
 // up to the 64 KiB allocation granularity and keeps one guard page below
 // StackLimit. wibo reserves exactly that here; the host pthread stack is
@@ -96,6 +133,7 @@ void wibo_initializeTibStackInfoSized(TEB *tibPtr, size_t stackSizeBytes) {
 	DEBUG_LOG("initializeTibStackInfo: using guest stack base=%p limit=%p\n", (void *)(uintptr_t)tibPtr->Tib.StackBase,
 			  (void *)(uintptr_t)tibPtr->Tib.StackLimit);
 }
+#endif
 
 void wibo_initializeTibStackInfo(TEB *tibPtr) {
 	wibo_initializeTibStackInfoSized(tibPtr, 0);

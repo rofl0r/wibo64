@@ -182,9 +182,9 @@ CORE_SRCS := \
 	src/tls.c \
 	src/unwind.c
 
-KERNEL32_NAMES := debugapi errhandlingapi fibersapi fileapi handleapi heapapi interlockedapi \
+KERNEL32_NAMES := codepage debugapi errhandlingapi fibersapi fileapi handleapi heapapi interlockedapi \
 	ioapiset libloaderapi memoryapi namedpipeapi processenv processthreadsapi profileapi \
-	stringapiset synchapi sysinfoapi timezoneapi winbase wincon winnls winnt wow64apiset
+	stringapiset synchapi sysinfoapi threadpoolapiset timezoneapi winbase wincon winnls winnt wow64apiset
 ADVAPI32_NAMES := processthreadsapi securitybaseapi winbase wincrypt winreg
 
 DLL_SRCS := \
@@ -387,7 +387,9 @@ FIXTURE_NAMES := test_external_dll test_dll_attach_failure test_thread_notificat
 	test_pipe_io test_namedpipe test_sysdir test_stringapiset test_srw_lock test_init_once \
 	test_init_once_execute test_gettickcount64 test_slist_interlocked test_locale_ex \
 	test_sync_ex test_wait_on_address test_env_strings test_msvcrt_printf test_msvcrt_stdio \
-	test_unhandled_exception test_msvcrt_mem test_dbghelp test_msvcrt_errno_locale test_msvcrt_putenv test_msvcrt_getenv_s test_msvcrt_putenv_s test_msvcrt_strdup test_msvcrt_stricmp test_msvcrt_errno_shim test_msvcrt_strcase test_msvcrt_strtol test_msvcrt_memicmp test_msvcrt_itoa test_msvcrt_wcsdup test_msvcrt_getpid test_msvcrt_wgetenv_s test_msvcrt_wputenv_s test_msvcrt_wputenv test_msvcrt_wgetenv test_msvcrt_scanf test_msvcrt_fdio test_msvcrt_swprintf# 32-bit guest SEH fixture: runs under wibo32 (i686 and x86_64 host builds), not under wibo64.
+	test_unhandled_exception test_msvcrt_mem test_dbghelp test_msvcrt_errno_locale test_msvcrt_putenv test_msvcrt_getenv_s test_msvcrt_putenv_s test_msvcrt_strdup test_msvcrt_stricmp test_msvcrt_errno_shim test_msvcrt_strcase test_msvcrt_strtol test_msvcrt_memicmp test_msvcrt_itoa test_msvcrt_wcsdup test_msvcrt_getpid test_msvcrt_wgetenv_s test_msvcrt_wputenv_s test_msvcrt_wputenv test_msvcrt_wgetenv test_msvcrt_scanf test_msvcrt_fdio test_msvcrt_swprintf \
+	test_condition_variable test_threadpool_work test_tls_thread test_heap_threads test_thread_stack_bounds test_ntquerydirectory
+# 32-bit guest SEH fixture: runs under wibo32 (i686 and x86_64 host builds), not under wibo64.
 ifneq ($(GUEST64),1)
 FIXTURE_NAMES += test_seh test_unwind_seh32 test_exit_unwind test_collide test_veh test_capture_context test_redirect test_eflags test_xmm32
 # The 32-bit unwind walks the guest ebp chain, so its frames must keep frame pointers.
