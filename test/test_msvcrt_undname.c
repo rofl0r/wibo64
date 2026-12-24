@@ -15,6 +15,16 @@ static void check(const char *mangled, const char *expected) {
 }
 
 int main(void) {
+	char longMangled[400];
+	longMangled[0] = '?';
+	memcpy(longMangled + 1, "func@", 5);
+	memset(longMangled + 6, 'A', 100);
+	longMangled[106] = '@';
+	memset(longMangled + 107, 'B', 100);
+	longMangled[207] = '@';
+	memset(longMangled + 208, 'C', 100);
+	strcpy(longMangled + 308, "@@YAHXZ");
+	check(longMangled, longMangled);
 	check("??0exception@@QAE@XZ", "public: __thiscall exception::exception(void)");
 	check("??1exception@@UAE@XZ", "public: virtual __thiscall exception::~exception(void)");
 	check("?what@exception@@UBEPBDXZ", "public: virtual char const * __thiscall exception::what(void)const ");
