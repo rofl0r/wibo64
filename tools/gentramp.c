@@ -1687,7 +1687,7 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
             bline(o, "\tadd esp, 8");
     }
 
-    if (((f->sourceCc == CC_STDCALL || f->sourceCc == CC_THISCALL) && !h2g ||
+    if ((((f->sourceCc == CC_STDCALL || f->sourceCc == CC_THISCALL) && !h2g) ||
          (h2g && f->sourceCc == CC_FASTCALL)) &&
         src.stackSize > 0)
         bline(o, "\tret %ld", src.stackSize);
