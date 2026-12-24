@@ -3988,7 +3988,7 @@ static bool demangleSymbol(const char *mangled, char *out, size_t cap) {
 	bool isDtor = false;
 	bool isVftable = false;
 	bool isOperatorNew = false;
-	char name[256];
+	char name[1024];
 	name[0] = 0;
 	if (st.p[0] == '?') {
 		st.p++;
@@ -4152,7 +4152,7 @@ static bool demangleSymbol(const char *mangled, char *out, size_t cap) {
 	if (*st.p) {
 		return false;
 	}
-	char qualName[512];
+	char qualName[1024];
 	size_t qualNameLength = strlen(name);
 	if (qualNameLength >= sizeof qualName) {
 		return false;
@@ -4166,7 +4166,7 @@ static bool demangleSymbol(const char *mangled, char *out, size_t cap) {
 				lastSep = q + 2;
 			}
 		}
-		char full[512];
+		char full[1024];
 		size_t lastNameLength = strlen(lastSep);
 		size_t dtorLength = isDtor ? 1 : 0;
 		size_t fullLength = qualNameLength + 2 + dtorLength + lastNameLength;
