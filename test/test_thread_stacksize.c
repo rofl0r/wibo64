@@ -21,8 +21,10 @@ static DWORD WINAPI worker(LPVOID param) {
 	return 0;
 }
 
+#ifndef _WIN64
 static uintptr_t g_mainBase;
 static uintptr_t g_mainLimit;
+#endif
 
 static uintptr_t reserveFor(SIZE_T size, DWORD flags) {
 	g_ran = 0;
@@ -41,11 +43,11 @@ static uintptr_t reserveFor(SIZE_T size, DWORD flags) {
 	// span equal to the main span means 1 MiB; a smaller reservation
 	// span means that span plus one guard page less than main excess.
 	uintptr_t span = g_base - g_limit;
-	uintptr_t mainSpan = g_mainBase - g_mainLimit;
 #ifdef _WIN64
 	// PE32+ TIB bounds describe the actual host stack, not a separate guest reserve.
 	return span;
 #else
+	uintptr_t mainSpan = g_mainBase - g_mainLimit;
 	if (span >= mainSpan) {
 		return 1048576;
 	}
@@ -55,8 +57,10 @@ static uintptr_t reserveFor(SIZE_T size, DWORD flags) {
 
 int main(void) {
 	NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+#ifndef _WIN64
 	g_mainBase = (uintptr_t)tib->StackBase;
 	g_mainLimit = (uintptr_t)tib->StackLimit;
+#endif
 	SIZE_T sizes[] = {0, 1, 100, 4096, 65536, 100000, 1048576};
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
 		uintptr_t reserve = reserveFor(sizes[i], 0);
