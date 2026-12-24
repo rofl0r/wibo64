@@ -1072,7 +1072,7 @@ DWORD WINAPI FormatMessageA(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, 
 		uint16_t language = (uint16_t)dwLanguageId;
 		uint16_t *wideCopy = NULL;
 		DWORD written =
-			copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, (LPWSTR)&wideCopy, 0, true);
+			copyMessageFromModule((HMODULE)(uintptr_t)lpSource, dwMessageId, language, (LPWSTR)&wideCopy, 0, true);
 		if (written == 0) {
 			return 0;
 		}
@@ -1241,7 +1241,8 @@ DWORD WINAPI FormatMessageW(DWORD dwFlags, LPCVOID lpSource, DWORD dwMessageId, 
 	if (dwFlags & kFormatMessageFromHmodule) {
 		uint16_t language = (uint16_t)dwLanguageId;
 		uint16_t *wide = NULL;
-		DWORD written = copyMessageFromModule((HMODULE)lpSource, dwMessageId, language, (LPWSTR)&wide, 0, true);
+		DWORD written =
+			copyMessageFromModule((HMODULE)(uintptr_t)lpSource, dwMessageId, language, (LPWSTR)&wide, 0, true);
 		if (written == 0) {
 			return 0;
 		}
