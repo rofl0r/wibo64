@@ -6133,7 +6133,7 @@ LPWSTR CDECL msvcrt__wctime(const LONG *t) {
 	for (size_t i = 0; i <= len; i++) {
 		t_wide[i] = (uint16_t)(unsigned char)narrow[i];
 	}
-	return (LPWSTR)toGuestPtr(t_wide);
+	return t_wide;
 }
 
 char *CDECL msvcrt__ui64toa(unsigned long long value, LPSTR buf, int radix) {
