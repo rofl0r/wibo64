@@ -657,7 +657,7 @@ HANDLE WINAPI OpenSemaphoreW(DWORD dwDesiredAccess, BOOL bInheritHandle, LPCWSTR
 	}
 	uint32_t hflags = bInheritHandle ? HANDLE_FLAG_INHERIT : 0;
 	HANDLE h = Handles_alloc(wibo_handles(), obj, dwDesiredAccess, hflags);
-	DEBUG_LOG("OpenSemaphoreW -> %p\n", (void *)h);
+	DEBUG_LOG("OpenSemaphoreW -> %p\n", (void *)(uintptr_t)h);
 	return h;
 }
 
