@@ -40,9 +40,6 @@ static const FILETIME kDefaultFindFileTime = {
 	(DWORD)((11644473600ULL * 10000000ULL) & 0xFFFFFFFFULL),
 	(DWORD)((11644473600ULL * 10000000ULL) >> 32)};
 
-static const FILETIME kDefaultFileInformationTime = {(DWORD)(UNIX_TIME_ZERO & 0xFFFFFFFFULL),
-													 (DWORD)(UNIX_TIME_ZERO >> 32)};
-
 static const uint32_t kFileReadMask = FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES;
 static const uint32_t kDirectoryReadMask = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_EA | FILE_READ_ATTRIBUTES;
 static const uint32_t kFileWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
