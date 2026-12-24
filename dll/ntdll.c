@@ -377,14 +377,14 @@ NTSTATUS WINAPI NtCreateFile(HANDLE *FileHandle, ULONG DesiredAccess, POBJECT_AT
 							 CreateDisposition == FILE_OVERWRITE_IF);
 		IoStatusBlock->Information = wasCreated ? 2 : 1;
 		IoStatusBlock->Status = STATUS_SUCCESS;
-		DEBUG_LOG("-> SUCCESS info=%lu h=%p\n", (unsigned long)IoStatusBlock->Information, (void *)h);
+		DEBUG_LOG("-> SUCCESS info=%lu h=%p\n", (unsigned long)IoStatusBlock->Information, (void *)(uintptr_t)h);
 		return STATUS_SUCCESS;
 	}
 }
 
 NTSTATUS WINAPI NtClose(HANDLE Handle) {
 	HOST_CONTEXT_GUARD();
-	DEBUG_LOG("NtClose(%p)\n", (void *)Handle);
+	DEBUG_LOG("NtClose(%p)\n", (void *)(uintptr_t)Handle);
 	if (CloseHandle(Handle)) {
 		return STATUS_SUCCESS;
 	}
@@ -471,7 +471,8 @@ NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcR
 									 FILE_INFORMATION_CLASS FileInformationClass, BOOLEAN ReturnSingleEntry,
 									 PUNICODE_STRING FileName, BOOLEAN RestartScan) {
 	HOST_CONTEXT_GUARD();
-	DEBUG_LOG("NtQueryDirectoryFile(%p, %p, %p, %u, %u, %d, %p, %d) ", (void *)FileHandle, (void *)(uintptr_t)Event,
+	DEBUG_LOG("NtQueryDirectoryFile(%p, %p, %p, %u, %u, %d, %p, %d) ", (void *)(uintptr_t)FileHandle,
+			  (void *)(uintptr_t)Event,
 			  FileInformation, (unsigned)Length, (unsigned)FileInformationClass, (int)ReturnSingleEntry, FileName,
 			  (int)RestartScan);
 	(void)Event;
