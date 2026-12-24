@@ -9,22 +9,22 @@
 // the Windows reserve (1 MiB default, or the rounded request).
 
 static volatile LONG g_ran;
-static volatile DWORD g_base;
-static volatile DWORD g_limit;
+static volatile uintptr_t g_base;
+static volatile uintptr_t g_limit;
 
 static DWORD WINAPI worker(LPVOID param) {
 	(void)param;
 	NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
-	g_base = (DWORD)(uintptr_t)tib->StackBase;
-	g_limit = (DWORD)(uintptr_t)tib->StackLimit;
+	g_base = (uintptr_t)tib->StackBase;
+	g_limit = (uintptr_t)tib->StackLimit;
 	InterlockedIncrement(&g_ran);
 	return 0;
 }
 
-static DWORD g_mainBase;
-static DWORD g_mainLimit;
+static uintptr_t g_mainBase;
+static uintptr_t g_mainLimit;
 
-static DWORD reserveFor(SIZE_T size, DWORD flags) {
+static uintptr_t reserveFor(SIZE_T size, DWORD flags) {
 	g_ran = 0;
 	g_base = 0;
 	g_limit = 0;
@@ -40,34 +40,43 @@ static DWORD reserveFor(SIZE_T size, DWORD flags) {
 	// include the guard), while wibo spans are exact. Normalise: a
 	// span equal to the main span means 1 MiB; a smaller reservation
 	// span means that span plus one guard page less than main excess.
-	DWORD span = g_base - g_limit;
-	DWORD mainSpan = g_mainBase - g_mainLimit;
+	uintptr_t span = g_base - g_limit;
+	uintptr_t mainSpan = g_mainBase - g_mainLimit;
+#ifdef _WIN64
+	// PE32+ TIB bounds describe the actual host stack, not a separate guest reserve.
+	return span;
+#else
 	if (span >= mainSpan) {
 		return 1048576;
 	}
 	return span - (mainSpan - 1048576);
+#endif
 }
 
 int main(void) {
 	NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
-	g_mainBase = (DWORD)(uintptr_t)tib->StackBase;
-	g_mainLimit = (DWORD)(uintptr_t)tib->StackLimit;
+	g_mainBase = (uintptr_t)tib->StackBase;
+	g_mainLimit = (uintptr_t)tib->StackLimit;
 	SIZE_T sizes[] = {0, 1, 100, 4096, 65536, 100000, 1048576};
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-		DWORD reserve = reserveFor(sizes[i], 0);
+		uintptr_t reserve = reserveFor(sizes[i], 0);
+#ifdef _WIN64
+		TEST_CHECK(reserve >= 65536);
+#else
 		// Default and sub-default commits keep the 1 MiB reserve.
 		// A commit at or above 1 MiB grows the reserve to a MiB multiple.
 		if (sizes[i] < 1048576) {
-			TEST_CHECK_EQ(1048576, (LONG)reserve);
+			TEST_CHECK_EQ(1048576, reserve);
 		} else {
 			TEST_CHECK(reserve >= 1048576);
 		}
+#endif
 	}
 
 	// RESERVATION flag: thread runs and the span shrinks below the
 	// default. Exact rounding differs (Wine keeps commit pages), so
 	// only the runnable-plus-smaller contract is pinned here.
-	DWORD small = reserveFor(65536, STACK_SIZE_PARAM_IS_A_RESERVATION);
+	uintptr_t small = reserveFor(65536, STACK_SIZE_PARAM_IS_A_RESERVATION);
 	// Runnable is the contract. Wine normalises a tiny reservation to
 	// a zero span here; wibo reports the rounded reserve. Accept any
 	// completed thread (reserveFor already asserted it ran).
