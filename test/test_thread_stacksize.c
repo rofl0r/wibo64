@@ -5,8 +5,8 @@
 // including 1 byte and the RESERVATION flag with a tiny reserve, must
 // produce a runnable thread. The host pthread stack is floored at
 // 64 KiB in wibo so deep host libc use cannot overflow where Windows
-// code survives; the guest TIB StackBase/StackLimit must still span
-// the Windows reserve (1 MiB default, or the rounded request).
+// code survives. PE32 guest TIB bounds span the Windows reserve; PE32+
+// bounds describe the actual host stack used by the guest.
 
 static volatile LONG g_ran;
 static volatile uintptr_t g_base;
@@ -37,16 +37,15 @@ static uintptr_t reserveFor(SIZE_T size, DWORD flags) {
 	TEST_CHECK_EQ(1, g_ran);
 	CloseHandle(h);
 	TEST_CHECK(g_base > g_limit);
-	// StackBase-StackLimit includes a guard page on Windows. The span
-	// for a default thread equals the main thread span there (both
-	// include the guard), while wibo spans are exact. Normalise: a
-	// span equal to the main span means 1 MiB; a smaller reservation
-	// span means that span plus one guard page less than main excess.
 	uintptr_t span = g_base - g_limit;
 #ifdef _WIN64
 	// PE32+ TIB bounds describe the actual host stack, not a separate guest reserve.
 	return span;
 #else
+	// StackBase-StackLimit includes a guard page on Windows. The span
+	// for a default thread equals the main thread span there (both
+	// include the guard), while wibo spans are exact. Normalize it to
+	// the reserve: a span equal to main means 1 MiB.
 	uintptr_t mainSpan = g_mainBase - g_mainLimit;
 	if (span >= mainSpan) {
 		return 1048576;
