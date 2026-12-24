@@ -233,7 +233,6 @@ static int collationCompareLevels(const uint16_t *a, size_t aLen, const uint16_t
 		if (level == 2 && (flags & kNormIgnoreCase) != 0) {
 			continue;
 		}
-		size_t n = na < nb ? na : nb;
 		size_t pa = 0, pb = 0;
 		while (pa < na || pb < nb) {
 			bool ha = pa < na;
