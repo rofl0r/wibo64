@@ -4348,12 +4348,6 @@ typedef struct {
 	uint32_t copyFunction;
 } WiboRttiCatchable;
 
-static uint32_t g_badCastVftable[4];
-static uint32_t g_badTypeidVftable[4];
-static uint32_t g_nonRttiObjectVftable[4];
-static uint32_t g_exceptionVftable[4];
-static uint32_t g_typeInfoCtorVftable[4];
-
 static bool rttiFindBase(uint32_t completeObj, const WiboCompleteObjectLocator *col, uint32_t targetTd,
 						 uint32_t *adjustedOut) {
 	const WiboClassHierarchyDescriptor *chd =
