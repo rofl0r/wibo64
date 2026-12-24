@@ -3758,7 +3758,11 @@ static bool demParseName(DemangleState *st, char *dst, size_t cap) {
 		return false;
 	}
 	if (st->nameCount < 10) {
-		snprintf(st->nameBuf[st->nameCount], sizeof st->nameBuf[0], "%s", dst);
+		if (n >= sizeof st->nameBuf[0]) {
+			st->failed = true;
+			return false;
+		}
+		memcpy(st->nameBuf[st->nameCount], dst, n + 1);
 		st->nameCount++;
 	}
 	return true;
@@ -3839,6 +3843,15 @@ static bool demQualName(DemangleState *st, char *dst, size_t cap) {
 		st->p++;
 	}
 	st->p++;
+	size_t needed = strlen(first);
+	for (int i = 0; i < scopeCount; i++) {
+		size_t scopeLength = strlen(scopes[i]);
+		if (needed >= cap || scopeLength > cap - needed - 1 || 2 > cap - needed - 1 - scopeLength) {
+			st->failed = true;
+			return false;
+		}
+		needed += scopeLength + 2;
+	}
 	for (int i = scopeCount - 1; i >= 0; i--) {
 		demAppend(dst, cap, scopes[i]);
 		demAppend(dst, cap, "::");
@@ -4140,7 +4153,11 @@ static bool demangleSymbol(const char *mangled, char *out, size_t cap) {
 		return false;
 	}
 	char qualName[512];
-	snprintf(qualName, sizeof qualName, "%s", name);
+	size_t qualNameLength = strlen(name);
+	if (qualNameLength >= sizeof qualName) {
+		return false;
+	}
+	memcpy(qualName, name, qualNameLength + 1);
 	if (isCtor || isDtor) {
 		// name already qualified "scope"; append ::scope or ::~scope.
 		const char *lastSep = qualName;
@@ -4150,8 +4167,19 @@ static bool demangleSymbol(const char *mangled, char *out, size_t cap) {
 			}
 		}
 		char full[512];
-		snprintf(full, sizeof full, "%s::%s%s", qualName, isDtor ? "~" : "", lastSep);
-		snprintf(qualName, sizeof qualName, "%s", full);
+		size_t lastNameLength = strlen(lastSep);
+		size_t dtorLength = isDtor ? 1 : 0;
+		size_t fullLength = qualNameLength + 2 + dtorLength + lastNameLength;
+		if (fullLength >= sizeof full) {
+			return false;
+		}
+		memcpy(full, qualName, qualNameLength);
+		memcpy(full + qualNameLength, "::", 2);
+		if (dtorLength) {
+			full[qualNameLength + 2] = '~';
+		}
+		memcpy(full + qualNameLength + 2 + dtorLength, lastSep, lastNameLength + 1);
+		memcpy(qualName, full, fullLength + 1);
 	}
 	const char *thisText = "";
 	if (isMember && !isStatic && thisQual == 'B') {
