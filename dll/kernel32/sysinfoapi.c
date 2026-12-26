@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "ntdll.h"
 #include "timeutil.h"
+#include "timezoneapi.h"
 
 #include <string.h>
 #include <sys/time.h>
@@ -78,26 +79,9 @@ void WINAPI GetSystemTime(LPSYSTEMTIME lpSystemTime) {
 		return;
 	}
 
-	time_t now = time(NULL);
-	struct tm tmUtc = {0};
-#if defined(_GNU_SOURCE) || defined(__APPLE__)
-	gmtime_r(&now, &tmUtc);
-#else
-	struct tm *tmp = gmtime(&now);
-	if (!tmp) {
-		return;
-	}
-	tmUtc = *tmp;
-#endif
-
-	lpSystemTime->wYear = (WORD)(tmUtc.tm_year + 1900);
-	lpSystemTime->wMonth = (WORD)(tmUtc.tm_mon + 1);
-	lpSystemTime->wDayOfWeek = (WORD)tmUtc.tm_wday;
-	lpSystemTime->wDay = (WORD)tmUtc.tm_mday;
-	lpSystemTime->wHour = (WORD)tmUtc.tm_hour;
-	lpSystemTime->wMinute = (WORD)tmUtc.tm_min;
-	lpSystemTime->wSecond = (WORD)tmUtc.tm_sec;
-	lpSystemTime->wMilliseconds = 0;
+	FILETIME now;
+	GetSystemTimeAsFileTime(&now);
+	FileTimeToSystemTime(&now, lpSystemTime);
 }
 
 void WINAPI GetLocalTime(LPSYSTEMTIME lpSystemTime) {
@@ -107,26 +91,12 @@ void WINAPI GetLocalTime(LPSYSTEMTIME lpSystemTime) {
 		return;
 	}
 
-	time_t now = time(NULL);
-	struct tm tmLocal = {0};
-#if defined(_GNU_SOURCE) || defined(__APPLE__)
-	localtime_r(&now, &tmLocal);
-#else
-	struct tm *tmp = localtime(&now);
-	if (!tmp) {
-		return;
+	FILETIME now;
+	FILETIME local;
+	GetSystemTimeAsFileTime(&now);
+	if (FileTimeToLocalFileTime(&now, &local)) {
+		FileTimeToSystemTime(&local, lpSystemTime);
 	}
-	tmLocal = *tmp;
-#endif
-
-	lpSystemTime->wYear = (WORD)(tmLocal.tm_year + 1900);
-	lpSystemTime->wMonth = (WORD)(tmLocal.tm_mon + 1);
-	lpSystemTime->wDayOfWeek = (WORD)tmLocal.tm_wday;
-	lpSystemTime->wDay = (WORD)tmLocal.tm_mday;
-	lpSystemTime->wHour = (WORD)tmLocal.tm_hour;
-	lpSystemTime->wMinute = (WORD)tmLocal.tm_min;
-	lpSystemTime->wSecond = (WORD)tmLocal.tm_sec;
-	lpSystemTime->wMilliseconds = 0;
 }
 
 void WINAPI GetSystemTimeAsFileTime(LPFILETIME lpSystemTimeAsFileTime) {
