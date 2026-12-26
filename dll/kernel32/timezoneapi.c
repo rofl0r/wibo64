@@ -316,6 +316,121 @@ BOOL WINAPI SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATION *lpTimeZ
 	return FileTimeToSystemTime(&localFileTime, lpLocalTime);
 }
 
+typedef struct HostTransition {
+	int64_t utcSeconds;
+	int64_t offsetBefore;
+	int64_t offsetAfter;
+} HostTransition;
+
+typedef struct HostZoneYear {
+	int year;
+	HostTransition toDaylight;
+	HostTransition toStandard;
+} HostZoneYear;
+
+// Seconds to add to UTC to get the host's local time. Also reports which tzname entry applies.
+static int64_t hostOffsetAt(int64_t seconds, int *nameIndexOut) {
+	time_t unixTime = (time_t)seconds;
+	struct tm localTm = {0};
+	int64_t localSeconds = seconds;
+	if (localtime_r(&unixTime, &localTm)) {
+		tmToUnixSeconds(&localTm, &localSeconds);
+	}
+	if (nameIndexOut) {
+		*nameIndexOut = localTm.tm_isdst > 0 ? 1 : 0;
+	}
+	return localSeconds - seconds;
+}
+
+// Finds the transitions of a year in which the host zone changes its offset once and changes it back. The larger
+// offset counts as daylight time: tm_isdst is no guide, because Dublin has it set in winter.
+static bool findHostTransitions(int year, HostZoneYear *out) {
+	const int64_t step = 7 * SECONDS_PER_DAY;
+	const int64_t end = daysFromCivil(year + 1, 1, 1) * SECONDS_PER_DAY;
+	int64_t time = daysFromCivil(year, 1, 1) * SECONDS_PER_DAY;
+	int64_t offset = hostOffsetAt(time, NULL);
+	HostTransition found[2] = {{0}};
+	unsigned count = 0;
+	while (time < end) {
+		int64_t next = time + step < end ? time + step : end;
+		int64_t nextOffset = hostOffsetAt(next, NULL);
+		if (nextOffset != offset) {
+			if (count == 2) {
+				return false;
+			}
+			int64_t before = time;
+			int64_t after = next;
+			while (after - before > 1) {
+				int64_t middle = before + (after - before) / 2;
+				if (hostOffsetAt(middle, NULL) == offset) {
+					before = middle;
+				} else {
+					after = middle;
+				}
+			}
+			found[count++] = (HostTransition){after, offset, nextOffset};
+		}
+		time = next;
+		offset = nextOffset;
+	}
+	if (count != 2 || found[0].offsetBefore != found[1].offsetAfter) {
+		return false;
+	}
+	bool daylightFirst = found[0].offsetAfter > found[0].offsetBefore;
+	out->year = year;
+	out->toDaylight = found[daylightFirst ? 0 : 1];
+	out->toStandard = found[daylightFirst ? 1 : 0];
+	return true;
+}
+
+// Describes a transition as a yearly rule. A transition at midnight can also be written as the last millisecond of
+// the previous day, as Windows does for zones that change "at 24:00".
+static SYSTEMTIME makeTransitionRule(const HostTransition *transition, bool lastInMonth, bool endOfDay) {
+	int64_t localSeconds = transition->utcSeconds + transition->offsetBefore - (endOfDay ? 1 : 0);
+	int64_t days = localSeconds / SECONDS_PER_DAY;
+	unsigned secondsOfDay = (unsigned)(localSeconds % SECONDS_PER_DAY);
+	CivilDate date = civilFromDays(days);
+	SYSTEMTIME rule = {0};
+	rule.wMonth = (WORD)date.month;
+	rule.wDayOfWeek = (WORD)((days + DAYS_TO_UNIX_EPOCH + 1) % 7);
+	rule.wDay = (WORD)(lastInMonth ? 5 : (date.day - 1) / 7 + 1);
+	rule.wHour = (WORD)(secondsOfDay / 3600);
+	rule.wMinute = (WORD)(secondsOfDay % 3600 / 60);
+	rule.wSecond = (WORD)(secondsOfDay % 60);
+	rule.wMilliseconds = endOfDay ? 999 : 0;
+	return rule;
+}
+
+// One date fits several rules, such as "fourth Sunday" and "last Sunday". Takes the one that predicts the most of
+// the given years; all of them are right for the first year.
+static SYSTEMTIME chooseTransitionRule(const HostZoneYear *years, unsigned yearCount, bool toDaylight) {
+	SYSTEMTIME best = {0};
+	unsigned bestMatches = 0;
+	for (unsigned variant = 0; variant < 4; ++variant) {
+		bool lastInMonth = (variant & 1) == 0;
+		bool endOfDay = (variant & 2) != 0;
+		SYSTEMTIME rule =
+			makeTransitionRule(toDaylight ? &years[0].toDaylight : &years[0].toStandard, lastInMonth, endOfDay);
+		unsigned matches = 0;
+		for (unsigned i = 0; i < yearCount; ++i) {
+			const HostTransition *transition = toDaylight ? &years[i].toDaylight : &years[i].toStandard;
+			int64_t expected = transition->utcSeconds + transition->offsetBefore - (endOfDay ? 1 : 0);
+			int64_t seconds = 0;
+			uint32_t hundreds = 0;
+			if (transitionToUnixParts(&rule, years[i].year, &seconds, &hundreds) && seconds == expected) {
+				++matches;
+			} else if (i == 0) {
+				break;
+			}
+		}
+		if (matches > bestMatches) {
+			best = rule;
+			bestMatches = matches;
+		}
+	}
+	return best;
+}
+
 static void copyTimeZoneName(WCHAR *dest, const char *src) {
 	if (!src) {
 		dest[0] = 0;
@@ -336,39 +451,38 @@ DWORD WINAPI GetTimeZoneInformation(LPTIME_ZONE_INFORMATION lpTimeZoneInformatio
 	}
 	memset(lpTimeZoneInformation, 0, sizeof(*lpTimeZoneInformation));
 	tzset();
-	time_t now = time(NULL);
-	struct tm localTm = {0};
-#if defined(_GNU_SOURCE) || defined(__APPLE__)
-	localtime_r(&now, &localTm);
-#else
-	struct tm *tmp = localtime(&now);
-	if (tmp) {
-		localTm = *tmp;
+	int64_t now = (int64_t)time(NULL);
+	int nameIndex = 0;
+	int64_t offset = hostOffsetAt(now, &nameIndex);
+	int64_t localDay = (now + offset) / SECONDS_PER_DAY;
+	int year = civilFromDays(localDay).year;
+
+	// The following years show which yearly rule the transitions of this year belong to.
+	HostZoneYear years[7];
+	if (!findHostTransitions(year, &years[0])) {
+		lpTimeZoneInformation->Bias = (LONG)(-offset / 60);
+		copyTimeZoneName(lpTimeZoneInformation->StandardName, tzname[nameIndex]);
+		copyTimeZoneName(lpTimeZoneInformation->DaylightName, tzname[nameIndex]);
+		return TIME_ZONE_ID_UNKNOWN;
 	}
-#endif
-	long offsetSeconds = 0;
-#if defined(__APPLE__) || defined(__linux__)
-	offsetSeconds = -localTm.tm_gmtoff;
-#else
-	extern long timezone;
-	offsetSeconds = timezone;
-	if (localTm.tm_isdst > 0) {
-		extern int daylight;
-		if (daylight) {
-			offsetSeconds -= 3600;
+	unsigned yearCount = 1;
+	for (int i = 1; i < 7; ++i) {
+		if (findHostTransitions(year + i, &years[yearCount])) {
+			++yearCount;
 		}
 	}
-#endif
-	lpTimeZoneInformation->Bias = (LONG)(offsetSeconds / 60);
-	copyTimeZoneName(lpTimeZoneInformation->StandardName, tzname[0]);
-	const char *daylightName = (daylight && tzname[1]) ? tzname[1] : tzname[0];
-	copyTimeZoneName(lpTimeZoneInformation->DaylightName, daylightName);
-	DWORD result = TIME_ZONE_ID_UNKNOWN;
-	if (daylight && localTm.tm_isdst > 0) {
-		lpTimeZoneInformation->DaylightBias = -60;
-		result = TIME_ZONE_ID_DAYLIGHT;
-	} else {
-		result = TIME_ZONE_ID_STANDARD;
-	}
-	return result;
+
+	int64_t standardOffset = years[0].toDaylight.offsetBefore;
+	int64_t daylightOffset = years[0].toDaylight.offsetAfter;
+	lpTimeZoneInformation->Bias = (LONG)(-standardOffset / 60);
+	lpTimeZoneInformation->DaylightBias = (LONG)((standardOffset - daylightOffset) / 60);
+	lpTimeZoneInformation->DaylightDate = chooseTransitionRule(years, yearCount, true);
+	lpTimeZoneInformation->StandardDate = chooseTransitionRule(years, yearCount, false);
+	int daylightNameIndex = 0;
+	int standardNameIndex = 0;
+	hostOffsetAt(years[0].toDaylight.utcSeconds, &daylightNameIndex);
+	hostOffsetAt(years[0].toStandard.utcSeconds, &standardNameIndex);
+	copyTimeZoneName(lpTimeZoneInformation->StandardName, tzname[standardNameIndex]);
+	copyTimeZoneName(lpTimeZoneInformation->DaylightName, tzname[daylightNameIndex]);
+	return offset == daylightOffset ? TIME_ZONE_ID_DAYLIGHT : TIME_ZONE_ID_STANDARD;
 }

@@ -290,6 +290,42 @@ static void test_systemtime_to_local_dst(void) {
     TEST_CHECK_EQ(ERROR_INVALID_PARAMETER, GetLastError());
 }
 
+static void test_current_time_zone(void) {
+    TIME_ZONE_INFORMATION zone;
+    DWORD id = GetTimeZoneInformation(&zone);
+    TEST_CHECK(id != TIME_ZONE_ID_INVALID);
+    TEST_CHECK_EQ(zone.DaylightDate.wMonth == 0, zone.StandardDate.wMonth == 0);
+    TEST_CHECK_EQ(id == TIME_ZONE_ID_UNKNOWN, zone.DaylightDate.wMonth == 0);
+
+    /* The documented formula gives the current local time */
+    LONG bias = zone.Bias;
+    if (id == TIME_ZONE_ID_STANDARD) {
+        bias += zone.StandardBias;
+    } else if (id == TIME_ZONE_ID_DAYLIGHT) {
+        bias += zone.DaylightBias;
+    }
+    FILETIME utc_ft, local_ft;
+    GetSystemTimeAsFileTime(&utc_ft);
+    TEST_CHECK(FileTimeToLocalFileTime(&utc_ft, &local_ft));
+    int64_t offset = (int64_t)(filetime_to_u64(&utc_ft) - filetime_to_u64(&local_ft));
+    TEST_CHECK_EQ(offset / 600000000LL, bias);
+
+    /* With the dates, the zone data gives the same result as the current zone for all of this year */
+    if (id != TIME_ZONE_ID_UNKNOWN) {
+        SYSTEMTIME now;
+        GetSystemTime(&now);
+        for (int month = 1; month <= 12; ++month) {
+            for (int day = 1; day <= 28; ++day) {
+                SYSTEMTIME time = utc(now.wYear, month, day, 12, 0, 0, 0);
+                SYSTEMTIME expected, actual;
+                TEST_CHECK(SystemTimeToTzSpecificLocalTime(NULL, &time, &expected));
+                TEST_CHECK(SystemTimeToTzSpecificLocalTime(&zone, &time, &actual));
+                TEST_CHECK(memcmp(&expected, &actual, sizeof(expected)) == 0);
+            }
+        }
+    }
+}
+
 int main(void) {
     test_systemtime_roundtrip();
     test_filetime_known_timestamp();
@@ -299,6 +335,7 @@ int main(void) {
     test_local_filetime_conversions();
     test_systemtime_to_local();
     test_systemtime_to_local_dst();
+    test_current_time_zone();
     return 0;
 }
 
