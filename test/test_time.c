@@ -213,6 +213,83 @@ static void test_systemtime_to_local(void) {
     TEST_CHECK_EQ(7, local_time.wMilliseconds);
 }
 
+static void check_local_time(const TIME_ZONE_INFORMATION *zone, SYSTEMTIME utc_time, int day, int hour, int minute) {
+    SYSTEMTIME local_time = {0};
+    TEST_CHECK(SystemTimeToTzSpecificLocalTime(zone, &utc_time, &local_time));
+    TEST_CHECK_EQ(day, local_time.wDay);
+    TEST_CHECK_EQ(hour, local_time.wHour);
+    TEST_CHECK_EQ(minute, local_time.wMinute);
+    TEST_CHECK_EQ(utc_time.wSecond, local_time.wSecond);
+    TEST_CHECK_EQ(utc_time.wMilliseconds, local_time.wMilliseconds);
+}
+
+static SYSTEMTIME utc(int year, int month, int day, int hour, int minute, int second, int ms) {
+    SYSTEMTIME st = {
+        .wYear = (WORD)year,
+        .wMonth = (WORD)month,
+        .wDay = (WORD)day,
+        .wHour = (WORD)hour,
+        .wMinute = (WORD)minute,
+        .wSecond = (WORD)second,
+        .wMilliseconds = (WORD)ms
+    };
+    return st;
+}
+
+static void test_systemtime_to_local_dst(void) {
+    /* Central Europe: last Sunday in March 02:00 to last Sunday in October 03:00 */
+    TIME_ZONE_INFORMATION berlin = {
+        .Bias = -60,
+        .StandardDate = {.wMonth = 10, .wDayOfWeek = 0, .wDay = 5, .wHour = 3},
+        .DaylightDate = {.wMonth = 3, .wDayOfWeek = 0, .wDay = 5, .wHour = 2},
+        .DaylightBias = -60
+    };
+    check_local_time(&berlin, utc(2026, 1, 15, 12, 0, 0, 0), 15, 13, 0);
+    check_local_time(&berlin, utc(2026, 7, 15, 12, 0, 0, 0), 15, 14, 0);
+    check_local_time(&berlin, utc(2026, 3, 29, 0, 59, 59, 999), 29, 1, 59);
+    check_local_time(&berlin, utc(2026, 3, 29, 1, 0, 0, 0), 29, 3, 0);
+    check_local_time(&berlin, utc(2026, 10, 25, 0, 59, 59, 999), 25, 2, 59);
+    check_local_time(&berlin, utc(2026, 10, 25, 1, 0, 0, 0), 25, 2, 0);
+
+    /* Southeast Australia: daylight time spans the new year */
+    TIME_ZONE_INFORMATION sydney = {
+        .Bias = -600,
+        .StandardDate = {.wMonth = 4, .wDayOfWeek = 0, .wDay = 1, .wHour = 3},
+        .DaylightDate = {.wMonth = 10, .wDayOfWeek = 0, .wDay = 1, .wHour = 2},
+        .DaylightBias = -60
+    };
+    check_local_time(&sydney, utc(2026, 1, 15, 12, 0, 0, 0), 15, 23, 0);
+    check_local_time(&sydney, utc(2026, 7, 15, 12, 0, 0, 0), 15, 22, 0);
+    check_local_time(&sydney, utc(2026, 12, 31, 13, 30, 0, 0), 1, 0, 30);
+    check_local_time(&sydney, utc(2026, 4, 4, 15, 59, 0, 0), 5, 2, 59);
+    check_local_time(&sydney, utc(2026, 4, 4, 16, 0, 0, 0), 5, 2, 0);
+
+    /* StandardBias counts too, and a date with a year happens once */
+    TIME_ZONE_INFORMATION once = {
+        .Bias = 0,
+        .StandardDate = {.wYear = 2026, .wMonth = 9, .wDay = 10, .wHour = 0},
+        .StandardBias = 15,
+        .DaylightDate = {.wYear = 2026, .wMonth = 5, .wDay = 10, .wHour = 0},
+        .DaylightBias = -30
+    };
+    check_local_time(&once, utc(2025, 7, 15, 12, 0, 0, 0), 15, 11, 45);
+    check_local_time(&once, utc(2026, 7, 15, 12, 0, 0, 0), 15, 12, 30);
+    check_local_time(&once, utc(2027, 7, 15, 12, 0, 0, 0), 15, 11, 45);
+
+    /* Without dates the two biases are ignored */
+    TIME_ZONE_INFORMATION no_dates = {.Bias = 300, .StandardBias = 15, .DaylightBias = -60};
+    check_local_time(&no_dates, utc(2026, 7, 15, 12, 0, 0, 0), 15, 7, 0);
+
+    /* One date without the other is invalid */
+    TIME_ZONE_INFORMATION invalid = berlin;
+    invalid.StandardDate.wMonth = 0;
+    SYSTEMTIME utc_time = utc(2026, 7, 15, 12, 0, 0, 0);
+    SYSTEMTIME local_time;
+    SetLastError(0);
+    TEST_CHECK(!SystemTimeToTzSpecificLocalTime(&invalid, &utc_time, &local_time));
+    TEST_CHECK_EQ(ERROR_INVALID_PARAMETER, GetLastError());
+}
+
 int main(void) {
     test_systemtime_roundtrip();
     test_filetime_known_timestamp();
@@ -221,6 +298,7 @@ int main(void) {
     test_setfiletime_roundtrip();
     test_local_filetime_conversions();
     test_systemtime_to_local();
+    test_systemtime_to_local_dst();
     return 0;
 }
 

@@ -218,6 +218,66 @@ BOOL WINAPI FileTimeToDosDateTime(const FILETIME *lpFileTime, LPWORD lpFatDate, 
 	return TRUE;
 }
 
+// Converts a transition date to seconds and 100 ns units of wall-clock time. A zero wYear means a yearly rule: wDay
+// is then the occurrence of wDayOfWeek in the month, and 5 selects the last one.
+static bool transitionToUnixParts(const SYSTEMTIME *rule, int year, int64_t *secondsOut, uint32_t *hundredsOut) {
+	SYSTEMTIME date = *rule;
+	if (rule->wYear == 0) {
+		if (rule->wMonth < 1 || rule->wMonth > 12 || rule->wDay < 1 || rule->wDay > 5 || rule->wDayOfWeek > 6) {
+			return false;
+		}
+		// 1970-01-01 was a Thursday; the offset keeps the operand positive for dates since 1601.
+		int64_t firstDay = daysFromCivil(year, rule->wMonth, 1);
+		unsigned firstDayOfWeek = (unsigned)((firstDay + DAYS_TO_UNIX_EPOCH + 1) % 7);
+		unsigned day = 1 + (rule->wDayOfWeek + 7U - firstDayOfWeek) % 7U + (rule->wDay - 1U) * 7U;
+		if (day > daysInMonth(year, rule->wMonth)) {
+			day -= 7;
+		}
+		date.wYear = (WORD)year;
+		date.wDay = (WORD)day;
+	}
+	return systemTimeToUnixParts(&date, secondsOut, hundredsOut);
+}
+
+// Returns the offset in minutes (UTC = local time + bias) that the zone uses at a UTC time.
+static bool zoneBiasAt(const TIME_ZONE_INFORMATION *zone, int64_t seconds, uint32_t hundreds, int64_t *biasOut) {
+	// Without transition dates, StandardBias and DaylightBias are ignored.
+	if (zone->DaylightDate.wMonth == 0) {
+		*biasOut = zone->Bias;
+		return true;
+	}
+	int64_t standardBias = (int64_t)zone->Bias + zone->StandardBias;
+	int64_t daylightBias = (int64_t)zone->Bias + zone->DaylightBias;
+	int64_t standardSeconds = seconds - standardBias * 60;
+	int64_t standardDay = standardSeconds / SECONDS_PER_DAY - (standardSeconds % SECONDS_PER_DAY < 0 ? 1 : 0);
+	int year = civilFromDays(standardDay).year;
+	if (year < 1601) {
+		year = 1601;
+	}
+
+	int64_t daylightStart = 0;
+	int64_t standardStart = 0;
+	uint32_t daylightHundreds = 0;
+	uint32_t standardHundreds = 0;
+	if (!transitionToUnixParts(&zone->DaylightDate, year, &daylightStart, &daylightHundreds) ||
+		!transitionToUnixParts(&zone->StandardDate, year, &standardStart, &standardHundreds)) {
+		return false;
+	}
+	// Each date is given in the local time that is in effect just before the transition.
+	daylightStart += standardBias * 60;
+	standardStart += daylightBias * 60;
+
+	bool afterDaylightStart =
+		seconds > daylightStart || (seconds == daylightStart && hundreds >= daylightHundreds);
+	bool beforeStandardStart =
+		seconds < standardStart || (seconds == standardStart && hundreds < standardHundreds);
+	// In the southern hemisphere daylight time spans the new year.
+	bool isDaylight = daylightStart < standardStart ? afterDaylightStart && beforeStandardStart
+													: afterDaylightStart || beforeStandardStart;
+	*biasOut = isDaylight ? daylightBias : standardBias;
+	return true;
+}
+
 BOOL WINAPI SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATION *lpTimeZoneInformation,
 											const SYSTEMTIME *lpUniversalTime, LPSYSTEMTIME lpLocalTime) {
 	HOST_CONTEXT_GUARD();
@@ -243,8 +303,12 @@ BOOL WINAPI SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATION *lpTimeZ
 		kernel32_setLastError(ERROR_INVALID_PARAMETER);
 		return FALSE;
 	}
-	// GetTimeZoneInformation reports Bias as the current offset, so apply it as-is.
-	int64_t localSeconds = seconds - (int64_t)lpTimeZoneInformation->Bias * 60;
+	int64_t bias = 0;
+	if (!zoneBiasAt(lpTimeZoneInformation, seconds, hundreds, &bias)) {
+		kernel32_setLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	int64_t localSeconds = seconds - bias * 60;
 	if (!unixPartsToFileTime(localSeconds, hundreds, &localFileTime)) {
 		kernel32_setLastError(ERROR_INVALID_PARAMETER);
 		return FALSE;
