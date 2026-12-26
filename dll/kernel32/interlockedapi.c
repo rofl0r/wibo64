@@ -106,3 +106,12 @@ PSLIST_ENTRY WINAPI InterlockedFlushSList(PSLIST_HEADER ListHead) {
 	pthread_mutex_unlock(&g_slistLock);
 	return (PSLIST_ENTRY)fromGuestPtr(previous);
 }
+
+USHORT WINAPI QueryDepthSList(PSLIST_HEADER ListHead) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("QueryDepthSList(%p)\n", ListHead);
+	pthread_mutex_lock(&g_slistLock);
+	USHORT depth = ListHead->Depth;
+	pthread_mutex_unlock(&g_slistLock);
+	return depth;
+}
