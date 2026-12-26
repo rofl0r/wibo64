@@ -90,6 +90,33 @@ static void test_getsystemtimeasfiletime(void) {
     TEST_CHECK_MSG(delta < 10000000ULL, "GetSystemTimeAsFileTime skew too large: %llu", (unsigned long long)delta);
 }
 
+/* All clocks must agree to the millisecond, also just after the start of a new second */
+static void test_system_clocks_agree(void) {
+    int saw_milliseconds = 0;
+    DWORD start = GetTickCount();
+    while (GetTickCount() - start < 1100) {
+        FILETIME before, after, utc_ft, local_before, local_after, local_ft;
+        SYSTEMTIME utc_time, local_time;
+        GetSystemTimeAsFileTime(&before);
+        GetSystemTime(&utc_time);
+        GetLocalTime(&local_time);
+        GetSystemTimeAsFileTime(&after);
+
+        TEST_CHECK(SystemTimeToFileTime(&utc_time, &utc_ft));
+        TEST_CHECK(filetime_to_u64(&utc_ft) + 10000 > filetime_to_u64(&before));
+        TEST_CHECK(filetime_to_u64(&utc_ft) <= filetime_to_u64(&after));
+
+        TEST_CHECK(FileTimeToLocalFileTime(&before, &local_before));
+        TEST_CHECK(FileTimeToLocalFileTime(&after, &local_after));
+        TEST_CHECK(SystemTimeToFileTime(&local_time, &local_ft));
+        TEST_CHECK(filetime_to_u64(&local_ft) + 10000 > filetime_to_u64(&local_before));
+        TEST_CHECK(filetime_to_u64(&local_ft) <= filetime_to_u64(&local_after));
+
+        saw_milliseconds |= utc_time.wMilliseconds != 0 && local_time.wMilliseconds != 0;
+    }
+    TEST_CHECK(saw_milliseconds);
+}
+
 static void test_gettickcount_progresses(void) {
     DWORD start = GetTickCount();
     Sleep(60);
@@ -217,6 +244,7 @@ int main(void) {
     test_systemtime_roundtrip();
     test_filetime_known_timestamp();
     test_getsystemtimeasfiletime();
+    test_system_clocks_agree();
     test_gettickcount_progresses();
     test_setfiletime_roundtrip();
     test_local_filetime_conversions();
